@@ -1,0 +1,11 @@
+--- a/shell/ash.c
++++ b/shell/ash.c
+@@ -1707,7 +1707,7 @@ setstackmark(struct stackmark *mark)
+ 	pushstackmark(mark, g_stacknxt == g_stackp->space && g_stackp != &stackbase);
+ }
+ 
+-static void
++static void __attribute__((noinline))
+ popstackmark(struct stackmark *mark)
+ {
+ 	struct stack_block *sp;

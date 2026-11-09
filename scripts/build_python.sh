@@ -30,11 +30,13 @@ HOST_INSTALL="${ROOT_DIR}/build/python-host-install/opt/py313-build"
 BUILD_DIR="${ROOT_DIR}/build/python-bpf"
 PREFIX="${ROOT_DIR}/root"
 
-# 缺失时克隆 v3.13.1（bpfvm patch 是 3.13.1 专属，必须锁 tag）；随后应用 patch
-# （--forward 幂等：已应用时跳过不报错）
+# 缺失时克隆 v3.13.1（bpfvm patch 是 3.13.1 专属，必须锁 tag）。源码树回到
+# 干净状态后应用 patch（可重入），patch 未命中由 set -e 直接报错中止。
 clone_if_missing "${PY_SRC}" https://github.com/python/cpython.git v3.13.1
-patch -d "${PY_SRC}" -p1 --forward \
-    < "${ROOT_DIR}/patches/cpython-3.13.1-bpfvm.patch" >/dev/null || true
+git -C "${PY_SRC}" reset --hard --quiet
+git -C "${PY_SRC}" clean -qfd
+patch -d "${PY_SRC}" -p1 --silent \
+    < "${ROOT_DIR}/patches/cpython-3.13.1-bpfvm.patch"
 
 # 宿主 build python：一次性构建，之后复用 build/python-host-install
 if [ ! -x "${HOST_INSTALL}/bin/python3.13" ]; then

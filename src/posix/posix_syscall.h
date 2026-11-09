@@ -415,6 +415,10 @@ public:
     int64_t do_recvfrom(vm* v);
     int64_t do_sendmsg(vm* v);
     int64_t do_recvmsg(vm* v);
+    int64_t do_recvmmsg(vm* v);
+    int64_t do_sendmmsg(vm* v);
+    // recvmsg 收完后的 msghdr 写回（do_recvmsg/do_recvmmsg 共用）
+    void recvmsg_writeback(struct msghdr* gmsg, struct msghdr* hmsg, int flags);
     int64_t do_shutdown(vm* v);
     int64_t do_setsockopt(vm* v);
     int64_t do_getsockopt(vm* v);

@@ -57,7 +57,8 @@ sh scripts/build_musl.sh     # → 安装到 root/{include,lib}（libc.a 含 _st
 ```bash
 ./scripts/build_root.sh                # 基础构建：guest 头 + musl（libc.a/libc.so/ldso）+ libcxx
 ./scripts/build_root.sh dash sbase     # 只构建指定组件（可多选），不跑基础构建：
-./scripts/build_root.sh openssl        #   busybox / dash / sbase / openssl / zlib / readline / python
+./scripts/build_root.sh openssl        #   busybox / dash / sbase / openssl / zlib / readline / python /
+                                       #   nghttp2 / nghttp3 / ngtcp2 / curl
 
 # 运行 dash（示例）
 ./build/bpfvm root/bin/dash
@@ -65,7 +66,7 @@ sh scripts/build_musl.sh     # → 安装到 root/{include,lib}（libc.a 含 _st
 
 ### 构建 OpenSSL 3.0（库 + CLI）
 
-`./scripts/build_root.sh openssl` 交叉编译 OpenSSL 3.0：产出 `root/lib/{libcrypto.a,libssl.a}`、`root/lib/{libcrypto.so,libssl.so}`、`root/include/openssl/` 头文件，以及 **`root/bin/openssl` CLI**（OpenSSL 自链的自包含静态 PIE，ssl/crypto/libc 全静态打入，无 DT_NEEDED，直接 `./build/bpfvm root/bin/openssl` 可跑）。Configure 经 `--config=cmake/openssl-bpf.conf` 注入 `bpf-unknown-none` 目标定义（`SIXTY_FOUR_BIT_LONG` bignum 启用 `__int128`（经 `BpfSoftFp` 软化）、`sys_id=BPFVM`、`thread_scheme=pthreads`），不改 OpenSSL 源码。
+`./scripts/build_root.sh openssl` 交叉编译 OpenSSL 3.5（3.5 起自带 QUIC-TLS API（`SSL_set_quic_tls_cbs`），curl HTTP/3 经 ngtcp2 依赖它）：产出 `root/lib/{libcrypto.a,libssl.a}`、`root/lib/{libcrypto.so,libssl.so}`、`root/include/openssl/` 头文件，以及 **`root/bin/openssl` CLI**（OpenSSL 自链的自包含静态 PIE，ssl/crypto/libc 全静态打入，无 DT_NEEDED，直接 `./build/bpfvm root/bin/openssl` 可跑）。Configure 经 `--config=cmake/openssl-bpf.conf` 注入 `bpf-unknown-none` 目标定义（`SIXTY_FOUR_BIT_LONG` bignum 启用 `__int128`（经 `BpfSoftFp` 软化）、`sys_id=BPFVM`、`thread_scheme=pthreads`）。两处源补丁（`patches/openssl-3.5-bpfvm.patch`，缘由见 patches/README.md）：bn_local.h 放开 `__BPF__` 的 int128 分支守卫；quic_impl.c 的 `quic_raise_non_normal_error`（6 具名参数 + 变参，BpfWideArgs 变参改写后超 BPF 寄存器数）改定参 + `ERR_set_error`。
 
 ```bash
 ./scripts/build_root.sh openssl  # → root/lib/{libcrypto,libssl}.{a,so} + root/bin/openssl
@@ -74,6 +75,24 @@ sh scripts/build_musl.sh     # → 安装到 root/{include,lib}（libc.a 含 _st
 printf 'abc' | ./build/bpfvm root/bin/openssl dgst -sha256
 ./build/bpfvm root/bin/openssl genrsa 512        # RSA（计算密集，大密钥较慢）
 ./build/bpfvm root/bin/openssl s_client -connect example.com:443 -servername example.com  # 真实 TLS 握手
+```
+
+### curl（HTTP/1.1 + HTTP/2 + HTTP/3）
+
+`./scripts/build_root.sh curl` 交叉编译 curl（依赖 openssl(3.5)/zlib/nghttp2/nghttp3/ngtcp2 组件，脚本内有产物检查）：
+
+- HTTP/2 走 nghttp2（ALPN h2）；HTTP/3 走 ngtcp2 + nghttp3，TLS 用 OpenSSL 3.5 的 QUIC-TLS API（`SSL_set_quic_tls_cbs`，ngtcp2 crypto/ossl 后端）。
+- VM 侧配套：`recvmmsg`/`sendmmsg` syscall（按块翻译 guest mmsghdr 后调宿主单次 `*mmsg`，见 `src/posix/socket.cpp`；curl 的 QUIC 收包路径使用 recvmmsg）。
+- CA 包经 `--with-ca-embed` 内嵌进二进制（chroot/--root 下宿主路径不可达，运行时零 CA 文件依赖）。
+- 栈按组件调大到 64KB（nghttp2_session_recv 等状态机函数局部缓冲超默认 16KB）。
+
+```bash
+./scripts/build_root.sh openssl zlib nghttp2 nghttp3 ngtcp2 curl
+CURL_LD="-e LD_LIBRARY_PATH=$PWD/root/lib"
+./build/bpfvm $CURL_LD root/bin/curl --version
+./build/bpfvm $CURL_LD root/bin/curl -sS -o /dev/null -w '%{http_code}\n' https://example.com    # TLS + ALPN h2
+./build/bpfvm $CURL_LD root/bin/curl -sS -o /dev/null -w '%{http_code}\n' --http3-only https://choury.com   # QUIC/HTTP3
+./build/bpfvm --root root /bin/curl -sS -o /dev/null -w '%{http_code}\n' --http3-only https://choury.com    # 同上，chroot 模式
 ```
 
 ## 运行与测试
@@ -123,6 +142,7 @@ make -C test
 │   │   ├── BpfSoftFp.cpp     #   把浮点 IR 改写为软浮点 call（启用 float/double）
 │   │   ├── BpfEmutls.cpp     #   emutls（annotate("emutls") → 每线程存储）
 │   │   └── BpfLibcallLower.cpp #  memcpy/memmove/memset/trap + floor/ceil/... → musl 调用
+│   │                           #  with.overflow intrinsic → 纯 64 位 IR（i128 widen 崩 ISel）
 │   └── insn_test.cpp         # 指令集单元测试
 ├── include/              # BPF Guest 程序使用的头文件（syscall ID、POSIX 类型、浮点 call 编号）
 ├── cmake/                # CMake 辅助脚本（CTest 集成等）

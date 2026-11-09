@@ -34,27 +34,28 @@ fix in-tree. Each patch is a unified diff applicable with `patch -p1` (or
   ldconfig 缓存也无 gcc/ld,最后按 `/lib`/`/usr/local/lib`/`/usr/lib`
   glob `lib<name>.so*` 返回首个 soname(配合本项目 ffi-bpf 的 `_ctypes`)。
 
-**Apply** (从解包后的源码根):
+**Apply**:
 
 ```sh
-tar xf cpython-3.13.1.tar.gz && cd cpython-3.13.1
-patch -p1 < /path/to/bpfvm/patches/cpython-3.13.1-bpfvm.patch
+git clone --depth 1 --branch v3.13.1 https://github.com/python/cpython.git
+patch -d cpython -p1 < /path/to/bpfvm/patches/cpython-3.13.1-bpfvm.patch
 ```
 
-或由 `./scripts/build_root.sh python` 自动完成(build_python 检测 thirdparty/cpython/ 缺失时
-git clone v3.13.1 并应用,幂等)。
+或由 `./scripts/build_root.sh python` 自动完成(git reset --hard + clean
+回干净状态后应用,可重入;patch 未命中由 set -e 报错中止)。
 
-**小版本更新(3.13.x)**:换新 tarball 重新解包,直接 `patch -p1` 重放;
-上下文漂移导致 hunk 失败时按 "bpfvm port" 注释手工对齐(每处改动都很小
-且局部),再从新旧干净源码树 diff 重新生成 patch:
+**小版本更新(3.13.x)**:`clone_if_missing` 的 ref 换新 tag 重克隆(删掉
+thirdparty/cpython 重跑),直接 `patch -p1` 重放;上下文漂移导致 hunk 失败时
+按 "bpfvm port" 注释手工对齐(每处改动都很小且局部),再从干净树 diff 重新
+生成 patch:
 
 ```sh
 diff -u pristine/Python/getargs.c thirdparty/cpython/Python/getargs.c | \
     sed '1s|.*|--- a/Python/getargs.c|;2s|.*|+++ b/Python/getargs.c|'
 ```
 
-**Regenerate**: patch 由 11 个文件的 `diff -u`(干净 tarball 解包 vs
-仓库 thirdparty/cpython/)拼合生成,排除 `__pycache__` 等构建噪声;文件清单见 patch 内
+**Regenerate**: `git -C thirdparty/cpython diff`(浅克隆树上全部修改即补丁
+全文;`git clean` 保证了树上除 patch 外无其他改动),文件清单见 patch 内
 `--- a/` 行。
 
 ## gdb-bpf-ptr-bit.patch
@@ -140,3 +141,60 @@ unpatched `gdb-multiarch` will reject the packet (`too long: expected 88, got
 
 **Upstream status**: bug report pending on sourceware Bugzilla (product=gdb,
 component=bpf). Link to be added here once filed.
+
+## openssl-3.5-bpfvm.patch
+
+**What**: OpenSSL `openssl-3.5` 分支的两处移植补丁:
+
+- `crypto/bn/bn_local.h` — `BN_UMULT_HIGH/LOHI` 段整体包在
+  `!defined(OPENSSL_NO_ASM)` 守卫内,而 Configure 对 no-asm 目标把
+  `OPENSSL_NO_ASM` 写进生成的 configuration.h(头文件里的 `#define`,命令行
+  `-U` 压不掉),`__int128` 分支因此永远不可达,`bn_mul_words` 等 bignum 原语
+  退化成 32 位学校书乘(每个 limb 乘 ~35 条 BPF 指令,genrsa 慢数百倍的主因)。
+  对 BPF 目标放开该守卫:`__BPF__` 下命中的唯一分支是 int128 宏(其余分支由
+  x86/arm 等 CPU 宏门控,BPF 皆不匹配,int128 经 `BpfSoftFp` 软化),asm 源
+  文件列表由 build.info 的 `!$disabled{asm}` 控制,不因此拉入任何 asm。
+- `ssl/quic/quic_impl.c` — `quic_raise_non_normal_error` 6 具名参数 + 变参,
+  BpfWideArgs 的变参改写只把变参打包成末尾 ptr(具名参数仍逐个走寄存器),
+  6+1 > 5 寄存器 BPF 后端 ISel 直接拒绝("too many arguments"/"stack
+  arguments are not supported")。所有 116 个调用点都经
+  `QUIC_RAISE_NON_NORMAL_ERROR` 宏、只传 6 个具名参数且 msg 恒为 NULL 或
+  无格式符字面量(变参从未被消费),改成定参 + 非变参的 `ERR_set_error`
+  语义等价。
+
+**Apply**: `./scripts/build_root.sh openssl` 自动完成(源码树是 git 浅克隆,
+先 `git reset --hard` + `git clean -fd` 回到干净状态再 `patch -p1`,可重入;
+patch 未命中由 set -e 报错中止)。
+手动:
+
+```sh
+git clone --depth 1 --branch openssl-3.5 https://github.com/openssl/openssl.git
+patch -d openssl -p1 < /path/to/bpfvm/patches/openssl-3.5-bpfvm.patch
+```
+
+**Regenerate**: `git -C thirdparty/openssl diff`(浅克隆树上的两处修改即
+补丁全文;剥掉 `diff --git`/`index` 头即本文件格式)。
+
+## busybox-1.37.0-bpfvm.patch
+
+**What**: `shell/ash.c` 的 `popstackmark` 加 `__attribute__((noinline))`。
+
+**Why**: LLVM BPF 后端 miscompile([#208984](https://github.com/llvm/llvm-project/issues/208984)):
+条件分支的目标块被优化成零指令(`unreachable`,或仅 `barrier()` 的 MBB 被
+`MachineBlockPlacement` 尾部复制且无终结符)时,分支偏移按空块地址计算,
+落到函数末尾之外。busybox `ash.c` 的 `ash_main` 内联 `INT_ON` 后恰好形成
+这种形状,症状是 ash 中按 Ctrl+C 直接退出 shell 而非回到提示符。
+`popstackmark` 不内联后,尾随 barrier 的块不再进入 `ash_main`,错误形状
+消失。根因/复现/上游状态详见 bpfvm 仓库 AGENTS.md 的 "Known upstream
+toolchain bugs" 一节。
+
+**Apply**: `./scripts/build_root.sh busybox` 自动完成(源码树是 git 浅克隆,
+`git reset --hard` + `git clean -fd` 回到干净状态后 `patch -p1`,可重入;
+patch 未命中由 set -e 报错中止)。手动:
+
+```sh
+git clone --depth 1 --branch 1_37_0 https://github.com/mirror/busybox.git
+patch -d busybox -p1 < /path/to/bpfvm/patches/busybox-1.37.0-bpfvm.patch
+```
+
+**Regenerate**: `git -C thirdparty/busybox diff -- shell/ash.c`。

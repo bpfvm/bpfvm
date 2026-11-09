@@ -474,6 +474,8 @@ int64_t (PosixSyscall::syscall)(vm* v, uint32_t call) {
     case BPF_SYS_RECVFROM:   return do_recvfrom(v);
     case BPF_SYS_SENDMSG:    return do_sendmsg(v);
     case BPF_SYS_RECVMSG:    return do_recvmsg(v);
+    case BPF_SYS_RECVMMSG:   return do_recvmmsg(v);
+    case BPF_SYS_SENDMMSG:   return do_sendmmsg(v);
     case BPF_SYS_SHUTDOWN:   return do_shutdown(v);
     case BPF_SYS_SETSOCKOPT: return do_setsockopt(v);
     case BPF_SYS_GETSOCKOPT: return do_getsockopt(v);

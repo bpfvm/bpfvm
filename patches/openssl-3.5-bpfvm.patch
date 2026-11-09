@@ -1,0 +1,36 @@
+--- a/crypto/bn/bn_local.h
++++ b/crypto/bn/bn_local.h
+@@ -362,7 +362,7 @@ struct bn_gencb_st {
+ #define BN_MUL_LOW_RECURSIVE_SIZE_NORMAL (32) /* 32 */
+ #define BN_MONT_CTX_SET_SIZE_WORD (64) /* 32 */
+ 
+-#if !defined(OPENSSL_NO_ASM) && !defined(OPENSSL_NO_INLINE_ASM) && !defined(PEDANTIC)
++#if (!defined(OPENSSL_NO_ASM) || defined(__BPF__)) && !defined(OPENSSL_NO_INLINE_ASM) && !defined(PEDANTIC)
+ /*
+  * BN_UMULT_HIGH section.
+  * If the compiler doesn't support 2*N integer type, then you have to
+--- a/ssl/quic/quic_impl.c
++++ b/ssl/quic/quic_impl.c
+@@ -118,10 +118,8 @@ static int quic_raise_non_normal_error(QCTX *ctx,
+     int line,
+     const char *func,
+     int reason,
+-    const char *fmt,
+-    ...)
++    const char *fmt)
+ {
+-    va_list args;
+ 
+     if (ctx != NULL) {
+         quic_set_last_error(ctx, SSL_ERROR_SSL);
+@@ -133,9 +131,7 @@ static int quic_raise_non_normal_error(QCTX *ctx,
+     ERR_new();
+     ERR_set_debug(file, line, func);
+ 
+-    va_start(args, fmt);
+-    ERR_vset_error(ERR_LIB_SSL, reason, fmt, args);
+-    va_end(args);
++    ERR_set_error(ERR_LIB_SSL, reason, fmt);
+ 
+     return 0;
+ }

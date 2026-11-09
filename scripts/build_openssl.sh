@@ -1,6 +1,7 @@
 #!/bin/bash
 # 构建 OpenSSL for BPF（root/lib/{libcrypto,libssl}.{a,so} + root/include/openssl/ +
-# root/bin/openssl）。源码浅克隆 openssl-3.0 到 thirdparty/openssl/。
+# root/bin/openssl）。源码浅克隆 openssl-3.5 到 thirdparty/openssl/（3.5 起自带 QUIC
+# 客户端 API，curl HTTP/3 经 ngtcp2 依赖它）。
 #   - .a 由 make build_libs 产出；.so 从 .a 合成（synth_so，依赖 libc.so）。
 #   - CLI 由 make build_programs 让 OpenSSL 自链为静态自包含 PIE（ssl/crypto/libc 全静态打入）。
 # 依赖：基础构建（libc.so 用于 .so 合成与 CLI 链接）、宿主 perl。
@@ -15,20 +16,17 @@ PREFIX="${ROOT_DIR}/root"
 BUILD_DIR="${ROOT_DIR}/build/openssl"
 BPF_CONF="${ROOT_DIR}/cmake/openssl-bpf.conf"
 
-clone_if_missing "${OPENSSL_DIR}" https://github.com/openssl/openssl.git openssl-3.0
+clone_if_missing "${OPENSSL_DIR}" https://github.com/openssl/openssl.git openssl-3.5
 
-# bn_local.h 的 BN_UMULT_HIGH/LOHI 段整体包在 !defined(OPENSSL_NO_ASM) 守卫内，而
-# Configure 对 no-asm 目标把 OPENSSL_NO_ASM 写进生成的 configuration.h（头文件里的
-# #define，命令行 -U 压不掉），__int128 分支因此永远不可达，bn_mul_words 等 bignum
-# 原语退化成 32 位学校书乘（每个 limb 乘 ~35 条 BPF 指令，genrsa 慢数百倍的主因）。
-# 对 BPF 目标放开该守卫：__BPF__ 下命中的唯一分支是 int128 宏（其余分支由 x86/arm
-# 等 CPU 宏门控，BPF 皆不匹配），asm 源文件列表由 build.info 的 !$disabled{asm}
-# 控制，不因此拉入任何 asm。
-# 幂等：已含 __BPF__ 的行不再匹配。
-perl -i -pe 's{^\#if !defined\(OPENSSL_NO_ASM\) && !defined\(OPENSSL_NO_INLINE_ASM\) && !defined\(PEDANTIC\)$}{\#if (!defined(OPENSSL_NO_ASM) || defined(__BPF__)) \&\& !defined(OPENSSL_NO_INLINE_ASM) \&\& !defined(PEDANTIC)}' \
-    "${OPENSSL_DIR}/crypto/bn/bn_local.h"
+# 应用 patches/openssl-3.5-bpfvm.patch（bn_local.h int128 守卫 + quic_impl.c 变参
+# 定参化，原因见 patches/README.md）。源码树是 git 浅克隆：reset+clean 回到干净
+# 状态后应用，构建可重入；patch 未命中（上游分支漂移）由 set -e 直接报错中止。
+git -C "${OPENSSL_DIR}" reset --hard --quiet
+git -C "${OPENSSL_DIR}" clean -qfd
+patch -d "${OPENSSL_DIR}" -p1 --silent \
+    < "${ROOT_DIR}/patches/openssl-3.5-bpfvm.patch"
 
-# out-of-tree 构建（从构建目录调 $srcdir/Configure，OpenSSL 3.0 官方支持），
+# out-of-tree 构建（从构建目录调 $srcdir/Configure，官方支持），
 # 源码树保持干净
 rm -rf "${BUILD_DIR}"
 mkdir -p "${BUILD_DIR}"
@@ -98,6 +96,12 @@ else
     fi
 fi
 echo "libcrypto.a / libssl.a / 头文件安装完成"
+
+# pkgconfig/*.pc 同样只落在 DESTDIR 下（curl/ngtcp2 的 configure 经 pkg-config
+# 探测 libssl/libcrypto，依赖这些 .pc）。
+if [ -d "${BUILD_DIR}/install_root${PREFIX}/lib/pkgconfig" ]; then
+    cp -f "${BUILD_DIR}/install_root${PREFIX}/lib/pkgconfig/"*.pc "${PREFIX}/lib/pkgconfig/"
+fi
 
 # 合成 .so（依赖链 libssl.so -> libcrypto.so -> libc.so）。
 echo "=== openssl: 合成 libcrypto.so / libssl.so ==="

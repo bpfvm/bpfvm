@@ -1,5 +1,6 @@
 #include "posix_internal.h"
 
+#include <algorithm>
 #include <sys/un.h>
 
 int64_t PosixSyscall::do_socket(vm* v) {
@@ -461,6 +462,37 @@ int64_t PosixSyscall::do_sendmsg(vm* v) {
     return rc;
 }
 
+// recvmsg 收完后的 msghdr 写回（do_recvmsg / do_recvmmsg 共用）。数据/name/cmsg
+// 内核已直接写进 guest 缓冲（translate_msghdr 产出的指针直指 guest 内存），此处
+// 同步长度与标志、转换地址、登记 SCM_RIGHTS 收到的 fd。gmsg 为已映射的 guest msghdr。
+void PosixSyscall::recvmsg_writeback(struct msghdr* gmsg, struct msghdr* hmsg, int flags) {
+    // 容量取 guest 传入的 msg_namelen（此刻 gmsg 尚未被写回，仍是原值）。
+    sockaddr_to_guest(static_cast<struct sockaddr*>(hmsg->msg_name), &hmsg->msg_namelen,
+                      gmsg->msg_namelen);
+    gmsg->msg_flags = hmsg->msg_flags;
+    gmsg->msg_namelen = hmsg->msg_namelen;
+    gmsg->msg_controllen = hmsg->msg_controllen;
+    // SCM_RIGHTS: host fd -> guest fd（host 内核已在本进程安装 host fd，登记进接收方 fd 表）。
+    for(struct cmsghdr* cmsg = CMSG_FIRSTHDR(hmsg); cmsg; cmsg = CMSG_NXTHDR(hmsg, cmsg)) {
+        if(cmsg->cmsg_level != SOL_SOCKET || cmsg->cmsg_type != SCM_RIGHTS) {
+            continue;
+        }
+        int* fds = reinterpret_cast<int*>(CMSG_DATA(cmsg));
+        int nfds = static_cast<int>((cmsg->cmsg_len - sizeof(struct cmsghdr)) / sizeof(int));
+        for(int i = 0; i < nfds; ++i) {
+            int host_fd = fds[i];
+            auto handle = std::make_shared<HostFd>(host_fd);
+            // execve 按 VM fd 表的 cloexec 位关 fd，宿主侧 O_CLOEXEC 永不触发，
+            // MSG_CMSG_CLOEXEC 必须落到位上
+            if(flags & MSG_CMSG_CLOEXEC) {
+                handle->cloexec = true;
+            }
+            int new_guest = ps->fds_emplace(handle);
+            fds[i] = new_guest;   // host fd -> guest fd，写回 guest 的 cmsg 缓冲区
+        }
+    }
+}
+
 int64_t PosixSyscall::do_recvmsg(vm* v) {
     int guest_fd = arg_s32(v->r(1));
     auto h = ps->find_fd(guest_fd);
@@ -472,39 +504,204 @@ int64_t PosixSyscall::do_recvmsg(vm* v) {
     if(gmsg == nullptr) {
         return -EFAULT;
     }
-
     struct msghdr hmsg;
     std::vector<iovec> hiov;
     int64_t err;
     if(!translate_msghdr(v, gmsg, &hmsg, hiov, /*writable=*/true, &err)) {
         return err;
     }
-
-    ssize_t rc = ::recvmsg(h->host_fd(), &hmsg, arg_s32(v->r(3)));
+    int flags = arg_s32(v->r(3));
+    ssize_t rc = ::recvmsg(h->host_fd(), &hmsg, flags);
     if(rc < 0) {
         return (errno == EINTR) ? SYSCALL_RESTART : -errno;
     }
-    // 容量取 guest 传入的 msg_namelen（此刻 gmsg 尚未被写回，仍是原值）。
-    sockaddr_to_guest(static_cast<struct sockaddr*>(hmsg.msg_name), &hmsg.msg_namelen,
-                      gmsg->msg_namelen);
-    // host 写回的状态拷给 guest msghdr
-    gmsg->msg_flags = hmsg.msg_flags;
-    gmsg->msg_namelen = hmsg.msg_namelen;
-    gmsg->msg_controllen = hmsg.msg_controllen;
-    // SCM_RIGHTS: host fd -> guest fd（host 内核已在本进程安装 host fd，登记进接收方 fd 表）。
-    for(struct cmsghdr* cmsg = CMSG_FIRSTHDR(&hmsg); cmsg; cmsg = CMSG_NXTHDR(&hmsg, cmsg)) {
-        if(cmsg->cmsg_level != SOL_SOCKET || cmsg->cmsg_type != SCM_RIGHTS) {
-            continue;
+    recvmsg_writeback(gmsg, &hmsg, flags);
+    return rc;
+}
+
+// mmsg 分块粒度：每块翻译 N 条 guest mmsghdr 成 host 侧数组后调一次宿主
+// ::recvmmsg/::sendmmsg。不一次翻满 vlen：稀疏批次（只到一两个包）时全量
+// 翻译是纯浪费；16 与 curl 的 MMSG_NUM 对齐。
+static constexpr unsigned MMSG_CHUNK = 16;
+
+int64_t PosixSyscall::do_recvmmsg(vm* v) {
+    int guest_fd = arg_s32(v->r(1));
+    auto h = ps->find_fd(guest_fd);
+    if(!h) {
+        return -EBADF;
+    }
+    unsigned vlen = arg_u32(v->r(3));
+    int flags = arg_s32(v->r(4));
+    if(vlen > 1024) {   // UIO_MAXIOV：同内核静默钳位，不报错
+        vlen = 1024;
+    }
+    if(vlen == 0) {
+        return 0;
+    }
+    struct mmsghdr* gvec = static_cast<struct mmsghdr*>(
+        v->mmu_w(v->r(2), sizeof(struct mmsghdr) * vlen));
+    if(gvec == nullptr) {
+        return -EFAULT;
+    }
+    // mmu_w：内核会把剩余时间写回该指针（musl 直传调用者的 timespec）
+    struct timespec* gts = static_cast<struct timespec*>(
+        v->mmu_w(v->r(5), sizeof(struct timespec)));
+    if(v->r(5) != 0 && gts == nullptr) {
+        return -EFAULT;
+    }
+    // timeout 直传内核（整批 deadline，跨条生效；等待/MSG_WAITFORONE 语义随内核）。
+    // 带 timeout 时不分块：分块会让每块各享全额 deadline，总等待被放大。
+    const unsigned chunk = (gts != nullptr) ? vlen : MMSG_CHUNK;
+    unsigned got = 0;
+    for(unsigned base = 0; base < vlen; base += chunk) {
+        const unsigned want = std::min(chunk, vlen - base);
+        std::vector<struct mmsghdr> hvec(want);
+        std::vector<std::vector<iovec>> hiov(want);
+        unsigned cnt = 0;
+        int64_t terr = 0;
+        for(unsigned j = 0; j < want; ++j) {
+            if(!translate_msghdr(v, &gvec[base + j].msg_hdr, &hvec[cnt].msg_hdr,
+                                 hiov[cnt], /*writable=*/true, &terr)) {
+                break;
+            }
+            ++cnt;
         }
-        int* fds = reinterpret_cast<int*>(CMSG_DATA(cmsg));
-        int nfds = static_cast<int>((cmsg->cmsg_len - sizeof(struct cmsghdr)) / sizeof(int));
-        for(int i = 0; i < nfds; ++i) {
-            int host_fd = fds[i];
-            int new_guest = ps->fds_emplace(std::make_shared<HostFd>(host_fd));
-            fds[i] = new_guest;   // host fd -> guest fd，写回 guest 的 cmsg 缓冲区
+        // 块首条目就翻译失败：一条未收返回错误；已收若干条则按内核语义返回条数
+        if(cnt == 0) {
+            if(got > 0) {
+                break;
+            }
+            return terr;
+        }
+        // WAITFORONE 的内核语义是整次调用收到首条后全部非阻塞；块内由内核自己
+        // 处理，跨块由 VM 补 MSG_DONTWAIT 保持
+        int cflags = flags;
+        if(got > 0 && (cflags & MSG_WAITFORONE)) {
+            cflags |= MSG_DONTWAIT;
+        }
+        int n = ::recvmmsg(h->host_fd(), hvec.data(), cnt, cflags, gts);
+        if(n < 0) {
+            if(got > 0) {
+                break;
+            }
+            return (errno == EINTR) ? SYSCALL_RESTART : -errno;
+        }
+        for(int j = 0; j < n; ++j) {
+            gvec[base + j].msg_len = hvec[j].msg_len;
+            recvmsg_writeback(&gvec[base + j].msg_hdr, &hvec[j].msg_hdr, cflags);
+        }
+        got += n;
+        if(cnt < want || static_cast<unsigned>(n) < cnt) {
+            break;   // 块内有条目翻译失败，或队列已排空/超时
         }
     }
-    return rc;
+    return static_cast<int64_t>(got);
+}
+
+int64_t PosixSyscall::do_sendmmsg(vm* v) {
+    int guest_fd = arg_s32(v->r(1));
+    auto h = ps->find_fd(guest_fd);
+    if(!h) {
+        return -EBADF;
+    }
+    unsigned vlen = arg_u32(v->r(3));
+    int flags = arg_s32(v->r(4));
+    if(vlen > 1024) {   // UIO_MAXIOV：同内核静默钳位，不报错
+        vlen = 1024;
+    }
+    if(vlen == 0) {
+        return 0;
+    }
+    struct mmsghdr* gvec = static_cast<struct mmsghdr*>(
+        v->mmu_w(v->r(2), sizeof(struct mmsghdr) * vlen));
+    if(gvec == nullptr) {
+        return -EFAULT;
+    }
+    unsigned sent = 0;
+    for(unsigned base = 0; base < vlen; base += MMSG_CHUNK) {
+        const unsigned want = std::min(MMSG_CHUNK, vlen - base);
+        std::vector<struct mmsghdr> hvec(want);
+        std::vector<std::vector<iovec>> hiov(want);
+        // sockaddr/cmsg 的改写产物需存活到 ::sendmmsg 返回
+        std::vector<struct sockaddr_storage> haddr(want);
+        std::vector<std::vector<char>> cmsg_buf(want);
+        unsigned cnt = 0;
+        int64_t terr = 0;
+        for(unsigned j = 0; j < want; ++j) {
+            struct msghdr* hm = &hvec[cnt].msg_hdr;
+            if(!translate_msghdr(v, &gvec[base + j].msg_hdr, hm, hiov[cnt],
+                                 /*writable=*/false, &terr)) {
+                break;
+            }
+            // msg_name 的 AF_UNIX pathname 过 chroot 前缀转换（同 do_sendmsg）
+            if(hm->msg_name != nullptr && hm->msg_namelen > 0) {
+                socklen_t hlen = hm->msg_namelen;
+                const struct sockaddr* host_addr = sockaddr_to_host(
+                    static_cast<const struct sockaddr*>(hm->msg_name),
+                    hm->msg_namelen, &haddr[cnt], &hlen);
+                if(host_addr == nullptr) {
+                    terr = -EINVAL;
+                    break;
+                }
+                hm->msg_name = const_cast<struct sockaddr*>(host_addr);
+                hm->msg_namelen = hlen;
+            }
+            // cmsg 本地副本上改写 SCM_RIGHTS guest fd -> host fd（同 do_sendmsg）
+            if(hm->msg_control != nullptr && hm->msg_controllen > 0) {
+                cmsg_buf[cnt].resize(hm->msg_controllen);
+                memcpy(cmsg_buf[cnt].data(), hm->msg_control, hm->msg_controllen);
+                hm->msg_control = cmsg_buf[cnt].data();
+                bool bad_fd = false;
+                for(struct cmsghdr* cmsg = CMSG_FIRSTHDR(hm); cmsg;
+                    cmsg = CMSG_NXTHDR(hm, cmsg)) {
+                    if(cmsg->cmsg_level != SOL_SOCKET || cmsg->cmsg_type != SCM_RIGHTS) {
+                        continue;
+                    }
+                    int* fds = reinterpret_cast<int*>(CMSG_DATA(cmsg));
+                    int nfds = static_cast<int>(
+                        (cmsg->cmsg_len - sizeof(struct cmsghdr)) / sizeof(int));
+                    for(int k = 0; k < nfds; ++k) {
+                        auto fd_h = ps->find_fd(fds[k]);
+                        if(!fd_h) {
+                            bad_fd = true;
+                            break;
+                        }
+                        fds[k] = fd_h->host_fd();
+                    }
+                    if(bad_fd) {
+                        break;
+                    }
+                }
+                if(bad_fd) {
+                    terr = -EBADF;
+                    break;
+                }
+            }
+            ++cnt;
+        }
+        // 块首条目就失败：一条未发返回错误；已发若干条则按内核语义返回条数
+        if(cnt == 0) {
+            if(sent > 0) {
+                break;
+            }
+            return terr;
+        }
+        int n = ::sendmmsg(h->host_fd(), hvec.data(), cnt, flags);
+        if(n < 0) {
+            if(sent > 0) {
+                break;
+            }
+            return (errno == EINTR) ? SYSCALL_RESTART : -errno;
+        }
+        for(int j = 0; j < n; ++j) {
+            gvec[base + j].msg_len = hvec[j].msg_len;
+        }
+        sent += n;
+        if(cnt < want || static_cast<unsigned>(n) < cnt) {
+            break;   // 块内有条目失败，或内核没送满整块（队满/EAGAIN）
+        }
+    }
+    return static_cast<int64_t>(sent);
 }
 
 // ===========================================================================

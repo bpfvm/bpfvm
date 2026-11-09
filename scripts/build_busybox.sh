@@ -17,7 +17,15 @@ require_base
 # busybox 某些 applet 区分 linux，需要 __linux__ 宏（COMMON_CFLAGS 默认不带）。
 COMMON_CFLAGS="${COMMON_CFLAGS} -D__linux__"
 BB_DIR="${ROOT_DIR}/thirdparty/busybox"
-clone_if_missing "${BB_DIR}" https://github.com/mirror/busybox.git
+clone_if_missing "${BB_DIR}" https://github.com/mirror/busybox.git 1_37_0
+
+# 应用 patches/busybox-1.37.0-bpfvm.patch（ash.c popstackmark noinline，原因见
+# patches/README.md）。源码树是 git 浅克隆：reset+clean 回到干净状态后应用，
+# 可重入；patch 未命中由 set -e 直接报错中止。
+git -C "${BB_DIR}" reset --hard --quiet
+git -C "${BB_DIR}" clean -qfd
+patch -d "${BB_DIR}" -p1 --silent \
+    < "${ROOT_DIR}/patches/busybox-1.37.0-bpfvm.patch"
 
 # 屏蔽系统 bpf-gcc，让 clang fallback 到 host gcc：
 # bpf-gcc 的 *link spec 不透传 -static 给 ld（upstream binutils-bpf 缺陷），静态模式下产出
@@ -120,15 +128,6 @@ do_build() {
 
 LINK_MODE="${LINK_MODE:-dyn}"
 do_configure
-
-# === 移植补丁：ash Ctrl+C 退出 bug（LLVM BPF 后端 miscompile workaround）===
-# 给 popstackmark 加 noinline 阻断内联，绕过后端 bug。根因/机制/upstream issue
-# 详见 AGENTS.md 第 5 节 "Known LLVM BPF backend bugs"。
-# 幂等：已是 noinline 则跳过（perl s/// 不匹配已改过的行）。
-if ! perl -0777 -ne 'exit 0 if /static void __attribute__\(\(noinline\)\)\npopstackmark/; exit 1' "${BB_DIR}/shell/ash.c"; then
-    echo "=== busybox: patch ash.c popstackmark -> noinline (Ctrl+C bug fix) ==="
-    perl -0777 -i -pe 's/^static void\n(popstackmark\(struct stackmark)/static void __attribute__((noinline))\n$1/m' "${BB_DIR}/shell/ash.c"
-fi
 
 do_build
 
