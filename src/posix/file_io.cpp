@@ -52,6 +52,9 @@ int64_t PosixSyscall::do_openat(vm* v) {
     if(!read_c_string(v, v->r(2), path, 4096)) {
         return -EFAULT;
     }
+    if(path.empty()) {
+        return -ENOENT;
+    }
     int flags = arg_s32(v->r(3));
     mode_t mode = (mode_t)(arg_u32(v->r(4)) & ~ps->umask);
 

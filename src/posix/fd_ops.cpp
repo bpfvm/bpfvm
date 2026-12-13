@@ -1,4 +1,5 @@
 #include "posix_internal.h"
+#include "root_fs.h"
 
 #include <asm/ioctl.h>
 #include <sys/ioctl.h>   // FIONBIO/FIONREAD（socket 非阻塞/可读字节查询，OpenSSL BIO 用）
@@ -155,8 +156,14 @@ int64_t PosixSyscall::do_fcntl(vm* v) {
             rc = host_fgetfl_to_guest(rc);
         }
     } else if (cmd == F_SETFL) {
+        int hfl = guest_setfl_flags((unsigned)arg);
+        // chroot 下外部 O_APPEND fd（如 >> /host/log）禁止剥离 O_APPEND。
+        if(is_chroot_anchored() && h->is_external_host_fd() && !(hfl & O_APPEND)) {
+            int cur = fcntl(hfd, F_GETFL);
+            if(cur >= 0 && (cur & O_APPEND)) return -EPERM;
+        }
         // 可置位 flag 里只有 O_DIRECT 会错位（aarch64），其余同值
-        rc = fcntl(hfd, F_SETFL, guest_setfl_flags((unsigned)arg));
+        rc = fcntl(hfd, F_SETFL, hfl);
     } else if (cmd == F_GETLK) {
         void* guest_arg = v->mmu_w(arg, sizeof(struct flock));
         if(guest_arg == nullptr) {

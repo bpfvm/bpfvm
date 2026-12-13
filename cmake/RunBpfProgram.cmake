@@ -10,8 +10,9 @@
 #   host bpfvm 跑 bpfvm.bpf，内层 bpfvm 再跑 prog。内层 bpfvm 交叉编译到 BPF 目标，
 #   其 JIT 编译器在编译期被桩化（src/insn.cpp: StubJitCompiler，compile() 恒返回
 #   nullptr），故内层恒为纯解释器——嵌套变体无 jit/interp 之分，只按程序类型区分。
-#   chroot 模式下嵌套变体用 `bpfvm bpfvm.bpf -- --root <rootfs> /<name>.<suffix>`，
-#   `--` 阻止 host bpfvm 的 getopt 把 --root 抢成自己的选项透传给内层。
+#   chroot 模式下嵌套变体用 `bpfvm bpfvm.bpf --root <rootfs> /<name>.<suffix>`，
+#   外层 bpfvm 的 getopt optstring 以 '+' 开头（遇首个非选项参数即停），--root
+#   及其后全部透传给 bpfvm.bpf 由其自行解析。
 #   耗时过长的用例跳过嵌套变体（见下方 BPF_NEST_SKIP 定义）。
 
 if(NOT DEFINED BPFVM)
@@ -150,6 +151,10 @@ foreach(v ${variants})
     elseif(DEFINED ROOT)
         # chroot 变体：建临时 rootfs（CMAKE_PID+label 唯一，ctest 并发/同用例多变体不冲突），
         # 拷入 prog（guest 路径 = /<name>.<suffix>）与 root/lib，--root 启动。
+        # BPFVM_CHROOT=1 告知测试程序本变体运行在 --root 下（部分 symlink 钳制
+        # 断言只在 chroot 语义下有确定结果，非 chroot 变体跳过）。
+        list(APPEND guest_env_args "-e" "BPFVM_CHROOT=1")
+        list(APPEND inner_env_args "-e" "BPFVM_CHROOT=1")
         set(rootfs "${WORKDIR}/build/rootfs_${NAME}_${CMAKE_PID}_${label}")
         file(REMOVE_RECURSE "${rootfs}")
         file(MAKE_DIRECTORY "${rootfs}")

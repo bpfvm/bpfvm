@@ -11,7 +11,6 @@
 #include <optional>
 #include <unistd.h>
 #include <fcntl.h>   // AT_FDCWD（guest_abs_path 的 dirfd 默认值）
-#include <sys/socket.h>   // sockaddr/socklen_t（sockaddr_to_host/to_guest 声明）
 #include <poll.h>   // pollfd/nfds_t（poll_core 声明）
 
 // 信号队列扫描上限（handle_signals 单轮最多处理的信号数，防止极端情况下死循环）。
@@ -143,10 +142,6 @@ class PosixSyscall: public SyscallHandler{
     struct SharedState {
         std::string cwd;
         std::array<signal_action, NSIG> signal_actions{};
-        // chroot 根目录（宿主绝对路径，无尾斜杠）。空 = 不 chroot。
-        // 随 fork/clone 自动传播（与 cwd 同级）。ps->cwd 存 guest 视角路径，
-        // guest 路径换算宿主路径时拼上此 root。
-        std::string root;
         // guest 程序路径（/proc/[pid]/exe symlink 目标，guest 视角绝对路径）。
         // 进程级（mm_struct::exe_file）：do_execveat 成功后更新；main.cpp 初次加载时补写。
         std::string exe_path;
@@ -165,7 +160,7 @@ class PosixSyscall: public SyscallHandler{
         // AtomicSharedPtr 不可拷贝构造，手写 copy ctor：其它字段逐字段拷贝，fds 共享
         // 同一不可变快照（fork 语义：父子共享 fd 表，之后各自 COW 独立）。
         SharedState(const SharedState& o)
-            : cwd(o.cwd), signal_actions(o.signal_actions), root(o.root),
+            : cwd(o.cwd), signal_actions(o.signal_actions),
               exe_path(o.exe_path), umask(o.umask),
               fds(AtomicSharedPtr<const FdMap>(o.fds.load())) {}
         SharedState& operator=(const SharedState&) = delete;
@@ -295,15 +290,10 @@ public:
     int allocate_fd(int min_fd = 0);
     bool read_c_string(vm* v, uint64_t addr, std::string& out, size_t max_len);
     bool read_c_string_array(vm* v, uint64_t addr, std::vector<std::string>& out, size_t max_count, size_t max_str_len);
+    std::string current_cwd() const { return ps->cwd.empty() ? std::string("/") : ps->cwd; }
     // 把任意 guest 路径（相对则用 dirfd 对应目录或 cwd）规范化为 guest 视角的绝对路径
     // 用于 Fd::path 存储与特殊设备（/dev/ptmx 等）匹配 —— 这些都应基于 guest 命名空间。
     std::string guest_abs_path(const std::string& path, int dirfd = AT_FDCWD);
-
-    // AF_UNIX pathname 地址的 chroot 视角转换
-    // 入向 guest sun_path -> 宿主路径，出向宿主写回的地址剥回 guest 视角。语义见 socket.cpp。
-    const struct sockaddr* sockaddr_to_host(const struct sockaddr* addr, socklen_t len,
-                                            struct sockaddr_storage* out, socklen_t* out_len);
-    void sockaddr_to_guest(struct sockaddr* addr, socklen_t* len, socklen_t capacity);
 
     // 宿主侧信号（物理终端 ^C/^Z/^\ / 终端挂断 / 外部 kill 给 bpfvm）转交 handler 路由。
     // 凭本 handler 掌握的 session/ctty/前台组决定目标：有控制终端->发到 ctty 的前台
@@ -362,9 +352,12 @@ public:
     int64_t do_fchdir(vm* v);
     int64_t do_getcwd(vm* v);
     int64_t do_statx(vm* v);
+    int64_t do_fchmod(vm* v);
     int64_t do_fchmodat(vm* v);
     int64_t do_utimensat(vm* v);
     int64_t do_faccessat(vm* v);
+    int64_t do_faccessat2(vm* v);
+    int64_t faccessat_impl(vm* v, int flags);
     int64_t do_kill(vm* v);
     int64_t do_sigqueueinfo(vm* v);
     int64_t do_tkill(vm* v);
@@ -417,8 +410,6 @@ public:
     int64_t do_recvmsg(vm* v);
     int64_t do_recvmmsg(vm* v);
     int64_t do_sendmmsg(vm* v);
-    // recvmsg 收完后的 msghdr 写回（do_recvmsg/do_recvmmsg 共用）
-    void recvmsg_writeback(struct msghdr* gmsg, struct msghdr* hmsg, int flags);
     int64_t do_shutdown(vm* v);
     int64_t do_setsockopt(vm* v);
     int64_t do_getsockopt(vm* v);

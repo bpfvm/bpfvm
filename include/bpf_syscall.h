@@ -116,6 +116,9 @@
 #define BPF_SYS_SIGQUEUEINFO    103 /* rt_sigqueueinfo(pid, sig, siginfo*) — sigqueue() 复用，携带 si_value */
 #define BPF_SYS_RECVMMSG        104 /* recvmmsg(fd, mmsghdr*, vlen, flags, timespec* timeout) — curl QUIC 收包路径 */
 #define BPF_SYS_SENDMMSG        105 /* sendmmsg(fd, mmsghdr*, vlen, flags) — recvmmsg 的发送侧对称接口 */
+#define BPF_SYS_OPENAT2         106 /* openat2(dirfd, path, how*, size) — Linux 1:1；RESOLVE_IN_ROOT 供嵌套 chroot 锚定 */
+#define BPF_SYS_FACCESSAT2      107 /* faccessat2(dirfd, path, mode, flags) — 4 参，与 3 参 faccessat 分离 */
+#define BPF_SYS_FCHMOD          108 /* fchmod(fd, mode) — 2 参，与 3 参 fchmodat 分离 */
 
 #define BPF_CALL_BASE 0x10000u
 #define BPF_CALL_ID(id) (BPF_CALL_BASE + (uint32_t)(id))
@@ -230,5 +233,8 @@
 #define BPF_CALL_SIGQUEUEINFO     BPF_CALL_ID(BPF_SYS_SIGQUEUEINFO)
 #define BPF_CALL_RECVMMSG         BPF_CALL_ID(BPF_SYS_RECVMMSG)
 #define BPF_CALL_SENDMMSG         BPF_CALL_ID(BPF_SYS_SENDMMSG)
+#define BPF_CALL_OPENAT2          BPF_CALL_ID(BPF_SYS_OPENAT2)
+#define BPF_CALL_FACCESSAT2       BPF_CALL_ID(BPF_SYS_FACCESSAT2)
+#define BPF_CALL_FCHMOD           BPF_CALL_ID(BPF_SYS_FCHMOD)
 
 #endif //BPF_SYSCALL_H

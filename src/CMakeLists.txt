@@ -5,6 +5,7 @@ set(CMAKE_ARCHIVE_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR})
 # VM 核心 + JIT 源（本目录维护）。
 set(_lib_sources
     insn.cpp
+    root_fs.cpp
     elf_loader.cpp
     pty.cpp
     gdb_server.cpp
@@ -121,7 +122,7 @@ add_executable(bpfvm main.cpp)
 target_link_libraries(bpfvm bpfvm_lib)
 
 # bpfvm-ld 只需离线链接逻辑，独立编译，不依赖 VM 运行时（bpfvm_lib）
-add_executable(bpfvm-ld ld_main.cpp elf_linker.cpp elf_loader.cpp)
+add_executable(bpfvm-ld ld_main.cpp elf_linker.cpp elf_loader.cpp root_fs.cpp)
 target_include_directories(bpfvm-ld PRIVATE ${CMAKE_SOURCE_DIR})
 target_link_libraries(bpfvm-ld ${LIBELF_LIBRARIES})
 

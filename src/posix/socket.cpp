@@ -1,4 +1,5 @@
 #include "posix_internal.h"
+#include "root_fs.h"
 
 #include <algorithm>
 #include <sys/un.h>
@@ -62,69 +63,210 @@ int64_t PosixSyscall::do_socketpair(vm* v) {
 // bind / listen / connect / shutdown —— 单 fd + 可选 sockaddr
 // ===========================================================================
 
-// AF_UNIX pathname 地址与文件 syscall 共用同一套路径视角（ps->root 前缀），
-// 否则 chroot 模式下 bind("/tmp/x.sock") 会落到宿主 /tmp 而非 rootfs 内。
-// 抽象命名空间（sun_path[0]=='\0'）不经文件系统，Linux chroot 同样不隔离，不转换。
-const struct sockaddr* PosixSyscall::sockaddr_to_host(const struct sockaddr* addr, socklen_t len,
-                                                      struct sockaddr_storage* out, socklen_t* out_len) {
-    if(len <= offsetof(struct sockaddr_un, sun_path) || addr->sa_family != AF_UNIX) {
-        return addr;
+// 出向 sockaddr 写回 guest：chroot 模式下先由本地 sockaddr_storage 承接完整宿主地址
+// （避免 guest 短缓冲截断宿主 --root 前缀导致泄漏或抹掉 *len > capacity 截断信号），
+// 经 guest_view 剥前缀后再按 capacity 拷回 guest，并写回转换后的完整长度。
+static void copy_sockaddr_to_guest(struct sockaddr* guest_addr, socklen_t* guest_len,
+                                   socklen_t capacity, struct sockaddr_storage* host_ss,
+                                   socklen_t host_len) {
+    if(guest_len == nullptr) return;
+    socklen_t out_len = host_len;
+    if(host_len > offsetof(struct sockaddr_un, sun_path) &&
+       host_ss->ss_family == AF_UNIX && is_chroot_anchored()) {
+        auto* un = reinterpret_cast<struct sockaddr_un*>(host_ss);
+        if(un->sun_path[0] != '\0') {
+            size_t plen = std::min<size_t>(host_len - offsetof(struct sockaddr_un, sun_path),
+                                           sizeof(un->sun_path));
+            std::string hp(un->sun_path, strnlen(un->sun_path, plen));
+            if(!path_in_root(hp)) {
+                // chroot 下隐藏 root 外继承 AF_UNIX socket 的宿主路径（按未命名 socket 返回）。
+                memset(un->sun_path, 0, sizeof(un->sun_path));
+                out_len = offsetof(struct sockaddr_un, sun_path);
+            } else {
+                std::string gp = guest_view(hp);
+                if(gp != hp) {
+                    memset(un->sun_path, 0, sizeof(un->sun_path));
+                    memcpy(un->sun_path, gp.c_str(), gp.size() + 1);
+                    out_len = offsetof(struct sockaddr_un, sun_path) + gp.size() + 1;
+                }
+            }
+        }
     }
-    const struct sockaddr_un* un = reinterpret_cast<const struct sockaddr_un*>(addr);
+    if(guest_addr != nullptr && capacity > 0 && out_len > 0) {
+        memcpy(guest_addr, host_ss, std::min<size_t>({capacity, out_len, sizeof(*host_ss)}));
+    }
+    *guest_len = out_len;
+}
+
+// 出向 sockaddr 辅助：与 HostSockaddr 对称，统一承接 accept4/recvfrom/getsockname/
+// getpeername 的写回。chroot 模式或 guest 容量为 0 时用本地 sockaddr_storage 承接宿主
+// 写回，剥前缀后再按 guest 容量截断拷回并写回真实长度。
+struct GuestSockaddrOut {
+    struct sockaddr* guest_addr = nullptr;
+    socklen_t* guest_len = nullptr;
+    socklen_t capacity = 0;
+    struct sockaddr_storage storage{};
+    socklen_t host_len = sizeof(storage);
+    bool bounced = false;
+
+    struct sockaddr* ptr() {
+        if(!guest_len) return nullptr;
+        return bounced ? reinterpret_cast<struct sockaddr*>(&storage) : guest_addr;
+    }
+    socklen_t* len_ptr() {
+        return guest_len ? &host_len : nullptr;
+    }
+    int init(vm* v, uint64_t addr_arg, uint64_t len_arg, bool require_addr) {
+        if(!require_addr && addr_arg == 0) return 0;
+        guest_len = static_cast<socklen_t*>(v->mmu_w(len_arg, sizeof(socklen_t)));
+        if(guest_len == nullptr || (require_addr && addr_arg == 0)) return -EFAULT;
+        capacity = *guest_len;
+        if(static_cast<int32_t>(capacity) < 0) return -EINVAL;
+        if(capacity > 0) {
+            guest_addr = static_cast<struct sockaddr*>(v->mmu_w(addr_arg, capacity));
+            if(guest_addr == nullptr) return -EFAULT;
+        }
+        bounced = is_chroot_anchored() || capacity == 0;
+        host_len = bounced ? sizeof(storage) : capacity;
+        return 0;
+    }
+    void finish() {
+        if(!guest_len) return;
+        if(bounced) {
+            copy_sockaddr_to_guest(guest_addr, guest_len, capacity, &storage, host_len);
+        } else {
+            *guest_len = host_len;
+        }
+    }
+};
+
+// 入向 sockaddr 解析产物：AF_UNIX pathname 改写进 storage；其余情况 ptr 直指原 guest
+// sockaddr。connect/sendto 等目标地址的 magic link 锚定 fd 由 ScopedFd 托管，析构时自动关闭
+// 并保留 errno。
+struct HostSockaddr {
+    const struct sockaddr* ptr = nullptr;
+    socklen_t len = 0;
+    struct sockaddr_storage storage{};
+    ScopedFd anchor;
+};
+
+// 统一入向 sockaddr 转换：
+//   - 非 AF_UNIX / 抽象命名空间（sun_path[0]=='\0'）：原样透传。
+//   - 非 chroot 且非 /proc|/dev：相对路径按 guest cwd 规范化后写入 out.storage。
+//   - chroot 或 /proc|/dev：经 open_in_root / ResolvePath 锚定解析：
+//       * 目标地址（for_bind=false）：sun_path 改为 "/proc/self/fd/<fd>" magic link（无 TOCTOU），
+//         fd 托管进 out.anchor 直至宿主 syscall 返回。
+//       * bind（for_bind=true）：锚定父目录并 readlink 取真实宿主路径 + 末段名，供后续
+//         getsockname 剥回 guest 视角（内核无 bindat(2)）。
+// 成功返回 0；失败返回负 errno。
+static int resolve_sockaddr(PosixSyscall* self, const struct sockaddr* addr, socklen_t len,
+                            bool for_bind, HostSockaddr& out) {
+    // 单次快照 guest sockaddr 到栈上 out.storage，防止多线程 guest 在校验后、宿主 syscall 前
+    // 篡改 sa_family 为 AF_UNIX 或把抽象命名空间 '\0' 改为 '/' 绕过 --root。
+    // len > sizeof(out.storage) (128 > sizeof(sockaddr_un)) 即使被改写为 AF_UNIX 也会被内核 EINVAL 拒绝。
+    if(len > 0 && len <= sizeof(out.storage)) {
+        memcpy(&out.storage, addr, len);
+        addr = reinterpret_cast<const struct sockaddr*>(&out.storage);
+    }
+    if(len <= offsetof(struct sockaddr_un, sun_path) || addr->sa_family != AF_UNIX) {
+        out.ptr = addr;
+        out.len = len;
+        return 0;
+    }
+    const auto* un = reinterpret_cast<const struct sockaddr_un*>(addr);
     if(un->sun_path[0] == '\0') {
-        return addr;
+        out.ptr = addr;
+        out.len = len;
+        return 0;
+    }
+    if(len > sizeof(struct sockaddr_un)) {
+        return -EINVAL;
     }
     char path[sizeof(un->sun_path) + 1];
     size_t avail = len - offsetof(struct sockaddr_un, sun_path);
-    if(avail > sizeof(un->sun_path)) {
-        avail = sizeof(un->sun_path);
-    }
     memcpy(path, un->sun_path, avail);
     path[avail] = '\0';   // 内核允许 sun_path 108 字节全满不 NUL 终止
 
-    std::string host = guest_abs_path(path);
-    if(!ps->root.empty() && ps->root != "/") {
-        host = std::filesystem::path(ps->root + host).lexically_normal().string();
+    std::string guest_abs = self->guest_abs_path(path);
+    bool anchored = is_chroot_anchored();
+    std::string host;
+    if(!anchored && !is_proc(guest_abs) && !is_dev(guest_abs)) {
+        host = guest_abs;
+    } else {
+        std::string probe = guest_abs;
+        std::string tail;
+        if(for_bind) {
+            std::string trimmed = guest_abs;
+            while(trimmed.size() > 1 && trimmed.back() == '/') trimmed.pop_back();
+            if(trimmed == "/proc" || trimmed == "/dev") {
+                return -EADDRINUSE;
+            }
+            int sret = split_guest_parent(guest_abs, probe, tail);
+            if(sret == -EBUSY) {
+                return -EADDRINUSE;
+            }
+            if(sret < 0) {
+                return sret;
+            }
+        }
+        ScopedFd fd;
+        std::shared_ptr<Fd> vh;
+        int target_fd = -1;
+        if(is_proc(probe) || is_dev(probe)) {
+            // /proc 与 /dev 经本 VM 虚拟层解析（BPF_O_PATH 下 /dev/ptmx 不分配 pty）。
+            vh = ResolvePath(self, probe)->open(BPF_O_PATH, 0);
+            if(!vh) return -errno;
+            struct statx stx;
+            if(for_bind) {
+                if(vh->fstatx(&stx, STATX_TYPE, 0) < 0 || !S_ISDIR(stx.stx_mode)) {
+                    return -ENOTDIR;
+                }
+            } else {
+                if(vh->fstatx(&stx, STATX_TYPE, 0) < 0 || !S_ISSOCK(stx.stx_mode)) {
+                    return -ECONNREFUSED;
+                }
+            }
+            if(!vh->is_plain_host_fd()) {
+                return for_bind ? -EROFS : -ECONNREFUSED;
+            }
+            auto host_h = std::static_pointer_cast<HostFd>(vh);
+            int hfd = host_h->host_fd();
+            if(anchored && !fd_in_root(hfd)) {
+                return for_bind ? -EROFS : -EACCES;
+            }
+            if(for_bind) {
+                target_fd = hfd;
+            } else {
+                fd.reset(host_h->release_fd());
+                target_fd = fd.get();
+            }
+        } else {
+            int oflags = for_bind ? (O_PATH | O_DIRECTORY | O_CLOEXEC) : (O_PATH | O_CLOEXEC);
+            fd.reset(open_in_root(probe.c_str(), oflags, 0));
+            if(!fd) return -errno;
+            target_fd = fd.get();
+        }
+        if(for_bind) {
+            std::string resolved;
+            if(!read_fd_path(target_fd, resolved)) return -errno;
+            if(fd_is_unlinked_path(target_fd, resolved)) return -ENOENT;
+            host = (resolved == "/") ? ("/" + tail) : (resolved + "/" + tail);
+        } else {
+            host = proc_fd_path(target_fd);
+            out.anchor = std::move(fd);
+        }
     }
-    socklen_t host_len = offsetof(struct sockaddr_un, sun_path) + host.size() + 1;
-    if(host_len > sizeof(struct sockaddr_un)) {
-        return nullptr;   // 加前缀后超出 sun_path 容量，调用方返回 -EINVAL
+    auto* hun = reinterpret_cast<struct sockaddr_un*>(&out.storage);
+    if(host.size() > sizeof(hun->sun_path)) {
+        return -EINVAL;
     }
-    struct sockaddr_un* hun = reinterpret_cast<struct sockaddr_un*>(out);
     memset(hun, 0, sizeof(*hun));
     hun->sun_family = AF_UNIX;
-    memcpy(hun->sun_path, host.c_str(), host.size() + 1);
-    *out_len = host_len;
-    return reinterpret_cast<const struct sockaddr*>(hun);
-}
-
-// 原地改写（只会变短，安全）。capacity 是调用方映射 addr 时的缓冲容量：内核只写
-// min(容量, 记录地址长度) 字节，*len 却报完整记录长度（move_addr_to_user 语义），
-// 扫描与清零须以实际写入范围为上限——越过会破坏缓冲外 guest 内存。
-void PosixSyscall::sockaddr_to_guest(struct sockaddr* addr, socklen_t* len, socklen_t capacity) {
-    if(addr == nullptr || len == nullptr || capacity <= offsetof(struct sockaddr_un, sun_path)) {
-        return;
-    }
-    if(*len <= offsetof(struct sockaddr_un, sun_path) || addr->sa_family != AF_UNIX) {
-        return;
-    }
-    struct sockaddr_un* un = reinterpret_cast<struct sockaddr_un*>(addr);
-    if(un->sun_path[0] == '\0') {
-        return;
-    }
-    if(ps->root.empty() || ps->root == "/") {
-        return;
-    }
-    size_t written = std::min(capacity, *len) - offsetof(struct sockaddr_un, sun_path);
-    std::string host_path(un->sun_path, strnlen(un->sun_path, written));
-    const std::string prefix = ps->root + "/";
-    if(host_path.compare(0, prefix.size(), prefix) != 0) {
-        return;   // 无 root 前缀的路径原样保留
-    }
-    std::string guest_path = "/" + host_path.substr(prefix.size());
-    memset(un->sun_path, 0, written);
-    memcpy(un->sun_path, guest_path.c_str(), guest_path.size() + 1);
-    *len = offsetof(struct sockaddr_un, sun_path) + guest_path.size() + 1;
+    memcpy(hun->sun_path, host.c_str(), host.size());
+    bool has_nul = host.size() < sizeof(hun->sun_path);
+    out.ptr = reinterpret_cast<const struct sockaddr*>(hun);
+    out.len = offsetof(struct sockaddr_un, sun_path) + host.size() + (has_nul ? 1 : 0);
+    return 0;
 }
 
 int64_t PosixSyscall::do_bind(vm* v) {
@@ -138,16 +280,11 @@ int64_t PosixSyscall::do_bind(vm* v) {
     if(addr == nullptr) {
         return -EFAULT;
     }
-    struct sockaddr_storage haddr;
-    socklen_t haddrlen = addrlen;
-    const struct sockaddr* host_addr = sockaddr_to_host(addr, addrlen, &haddr, &haddrlen);
-    if(host_addr == nullptr) {
-        return -EINVAL;
+    HostSockaddr ha;
+    if(int rc = resolve_sockaddr(this, addr, addrlen, /*for_bind=*/true, ha); rc < 0) {
+        return rc;
     }
-    if(::bind(h->host_fd(), host_addr, haddrlen) < 0) {
-        return -errno;
-    }
-    return 0;
+    return ::bind(h->host_fd(), ha.ptr, ha.len) < 0 ? -errno : 0;
 }
 
 int64_t PosixSyscall::do_listen(vm* v) {
@@ -174,14 +311,12 @@ int64_t PosixSyscall::do_connect(vm* v) {
     if(addr == nullptr) {
         return -EFAULT;
     }
-    struct sockaddr_storage haddr;
-    socklen_t haddrlen = addrlen;
-    const struct sockaddr* host_addr = sockaddr_to_host(addr, addrlen, &haddr, &haddrlen);
-    if(host_addr == nullptr) {
-        return -EINVAL;
+    HostSockaddr ha;
+    if(int rc = resolve_sockaddr(this, addr, addrlen, /*for_bind=*/false, ha); rc < 0) {
+        return rc;
     }
-    if(::connect(h->host_fd(), host_addr, haddrlen) < 0) {
-        // EINPROGRESS（非阻塞 socket，连接建立中）按 errno 透传；
+    if(::connect(h->host_fd(), ha.ptr, ha.len) < 0) {
+        // EINPROGRESS（非阻塞 socket，连接建立中）按 errno 透传
         return (errno == EINTR) ? SYSCALL_RESTART : -errno;
     }
     return 0;
@@ -210,33 +345,16 @@ int64_t PosixSyscall::do_accept4(vm* v) {
     if(!h) {
         return -EBADF;
     }
-    uint64_t addr_arg = v->r(2);
-    uint64_t addrlen_arg = v->r(3);
     int flags = arg_s32(v->r(4));
-
-    struct sockaddr* addr = nullptr;
-    socklen_t* addrlen = nullptr;
-    socklen_t curlen = 0;   // 入参：缓冲区容量
-    if(addr_arg != 0 && addrlen_arg != 0) {
-        addrlen = static_cast<socklen_t*>(v->mmu_w(addrlen_arg, sizeof(socklen_t)));
-        if(addrlen == nullptr) {
-            return -EFAULT;
-        }
-        curlen = *addrlen;
-        if(curlen > 0) {
-            addr = static_cast<struct sockaddr*>(v->mmu_w(addr_arg, curlen));
-            if(addr == nullptr) {
-                return -EFAULT;
-            }
-        }
+    GuestSockaddrOut out;
+    if(int rc = out.init(v, v->r(2), v->r(3), /*require_addr=*/false); rc < 0) {
+        return rc;
     }
-
-    int new_host = ::accept4(h->host_fd(), addr, addrlen, flags);
+    int new_host = ::accept4(h->host_fd(), out.ptr(), out.len_ptr(), flags);
     if(new_host < 0) {
         return (errno == EINTR) ? SYSCALL_RESTART : -errno;
     }
-    // addrlen 已被 host 写回（实际对端地址长度），host 直接写进了 guest 内存。
-    sockaddr_to_guest(addr, addrlen, curlen);
+    out.finish();
 
     auto handle = std::make_shared<HostFd>(new_host);
     if(flags & SOCK_CLOEXEC) {
@@ -271,17 +389,13 @@ int64_t PosixSyscall::do_sendto(vm* v) {
             return -EFAULT;
         }
     }
-    struct sockaddr_storage haddr;
-    socklen_t haddrlen = addrlen;
-    const struct sockaddr* host_addr = addr;
+    HostSockaddr ha;
     if(addr != nullptr) {
-        host_addr = sockaddr_to_host(addr, addrlen, &haddr, &haddrlen);
-        if(host_addr == nullptr) {
-            return -EINVAL;
+        if(int rc = resolve_sockaddr(this, addr, addrlen, /*for_bind=*/false, ha); rc < 0) {
+            return rc;
         }
     }
-
-    ssize_t rc = ::sendto(h->host_fd(), buf, len, flags, host_addr, haddrlen);
+    ssize_t rc = ::sendto(h->host_fd(), buf, len, flags, ha.ptr, ha.len);
     if(rc < 0) {
         return (errno == EINTR) ? SYSCALL_RESTART : -errno;
     }
@@ -301,29 +415,15 @@ int64_t PosixSyscall::do_recvfrom(vm* v) {
     }
     int flags = arg_s32(v->r(4));
 
-    struct sockaddr* addr = nullptr;
-    socklen_t* addrlen = nullptr;
-    socklen_t curlen = 0;   // 入参：缓冲区容量
-    if(v->r(5) != 0) {
-        addrlen = static_cast<socklen_t*>(v->mmu_w(v->r(0), sizeof(socklen_t)));
-        if(addrlen == nullptr) {
-            return -EFAULT;
-        }
-        curlen = *addrlen;
-        if(curlen > 0) {
-            addr = static_cast<struct sockaddr*>(v->mmu_w(v->r(5), curlen));
-            if(addr == nullptr) {
-                return -EFAULT;
-            }
-        }
+    GuestSockaddrOut out;
+    if(int rc = out.init(v, v->r(5), v->r(0), /*require_addr=*/false); rc < 0) {
+        return rc;
     }
-
-    ssize_t rc = ::recvfrom(h->host_fd(), buf, len, flags, addr, addrlen);
+    ssize_t rc = ::recvfrom(h->host_fd(), buf, len, flags, out.ptr(), out.len_ptr());
     if(rc < 0) {
         return (errno == EINTR) ? SYSCALL_RESTART : -errno;
     }
-    // addrlen 已被 host 写回（实际来源地址长度）。
-    sockaddr_to_guest(addr, addrlen, curlen);
+    out.finish();
     return rc;
 }
 
@@ -355,31 +455,36 @@ int64_t PosixSyscall::do_recvfrom(vm* v) {
 // hmsg.msg_iov 指向 caller 提供的 vector<iovec>（已填好翻译后的 iov_base）。
 // 失败（指针越界/iov 过多）返回 false 并设 *err 为负 errno。
 static bool translate_msghdr(vm* v, const struct msghdr* gmsg, struct msghdr* hmsg,
-                             std::vector<iovec>& hiov, bool writable, int64_t* err) {
+                             std::vector<iovec>& hiov, bool writable, int64_t* err,
+                             bool* has_name = nullptr) {
     memset(hmsg, 0, sizeof(*hmsg));
-    // msg_name + msg_namelen
-    hmsg->msg_namelen = gmsg->msg_namelen;
-    if(gmsg->msg_name != 0 && gmsg->msg_namelen > 0) {
-        hmsg->msg_name = writable
-            ? v->mmu_w(reinterpret_cast<uint64_t>(gmsg->msg_name), gmsg->msg_namelen)
-            : v->mmu(reinterpret_cast<uint64_t>(gmsg->msg_name), gmsg->msg_namelen);
+    // 整体单次快照 guest msghdr，防止多线程 TOCTOU 双重读取导致 mmu/mmu_w 长度与实际读写不一致。
+    struct msghdr g = *gmsg;
+    socklen_t namelen = g.msg_namelen;
+    uint64_t name_ptr = reinterpret_cast<uint64_t>(g.msg_name);
+    if(static_cast<int32_t>(namelen) < 0) { *err = -EINVAL; return false; }
+    hmsg->msg_namelen = namelen;
+    if(has_name) *has_name = (name_ptr != 0);
+    if(name_ptr != 0 && namelen > 0) {
+        hmsg->msg_name = writable ? v->mmu_w(name_ptr, namelen) : v->mmu(name_ptr, namelen);
         if(hmsg->msg_name == nullptr) { *err = -EFAULT; return false; }
     }
-    // msg_iov + msg_iovlen（guest 的 iovec 数组，逐个翻译 iov_base）
-    int niov = gmsg->msg_iovlen;
-    if(niov < 0) { *err = -EINVAL; return false; }
-    if(niov > 1024) { *err = -EMSGSIZE; return false; }   // UIO_MAXIOV
-    if(niov > 0 && gmsg->msg_iov != 0) {
-        const iovec* giov = static_cast<const iovec*>(
-            v->mmu(reinterpret_cast<uint64_t>(gmsg->msg_iov), sizeof(iovec) * (size_t)niov));
+    // msg_iov + msg_iovlen（guest 的 iovec 数组，逐项快照后翻译 iov_base）
+    if(static_cast<int64_t>(g.msg_iovlen) < 0) { *err = -EINVAL; return false; }
+    if(static_cast<uint64_t>(g.msg_iovlen) > 1024) { *err = -EMSGSIZE; return false; }   // UIO_MAXIOV
+    size_t niov = static_cast<size_t>(g.msg_iovlen);
+    if(niov > 0) {
+        uint64_t iov_ptr = reinterpret_cast<uint64_t>(g.msg_iov);
+        if(iov_ptr == 0) { *err = -EFAULT; return false; }
+        const iovec* giov = static_cast<const iovec*>(v->mmu(iov_ptr, sizeof(iovec) * niov));
         if(giov == nullptr) { *err = -EFAULT; return false; }
         hiov.resize(niov);
-        for(int i = 0; i < niov; ++i) {
-            hiov[i].iov_len = giov[i].iov_len;
-            if(giov[i].iov_base != 0 && giov[i].iov_len > 0) {
-                hiov[i].iov_base = writable
-                    ? v->mmu_w(reinterpret_cast<uint64_t>(giov[i].iov_base), giov[i].iov_len)
-                    : v->mmu(reinterpret_cast<uint64_t>(giov[i].iov_base), giov[i].iov_len);
+        for(size_t i = 0; i < niov; ++i) {
+            iovec iv = giov[i];
+            hiov[i].iov_len = iv.iov_len;
+            uint64_t base_ptr = reinterpret_cast<uint64_t>(iv.iov_base);
+            if(base_ptr != 0 && iv.iov_len > 0) {
+                hiov[i].iov_base = writable ? v->mmu_w(base_ptr, iv.iov_len) : v->mmu(base_ptr, iv.iov_len);
                 if(hiov[i].iov_base == nullptr) { *err = -EFAULT; return false; }
             } else {
                 hiov[i].iov_base = nullptr;
@@ -388,15 +493,55 @@ static bool translate_msghdr(vm* v, const struct msghdr* gmsg, struct msghdr* hm
         hmsg->msg_iov = hiov.data();
         hmsg->msg_iovlen = niov;
     }
-    // msg_control + msg_controllen（cmsg 缓冲区，send 用 mmu / recv 用 mmu_w）
-    hmsg->msg_controllen = gmsg->msg_controllen;
-    if(gmsg->msg_control != 0 && gmsg->msg_controllen > 0) {
+    // msg_control + msg_controllen（基于快照翻译，send 用 mmu / recv 用 mmu_w）
+    hmsg->msg_controllen = g.msg_controllen;
+    uint64_t ctrl_ptr = reinterpret_cast<uint64_t>(g.msg_control);
+    if(ctrl_ptr != 0 && g.msg_controllen > 0) {
         hmsg->msg_control = writable
-            ? v->mmu_w(reinterpret_cast<uint64_t>(gmsg->msg_control), gmsg->msg_controllen)
-            : v->mmu(reinterpret_cast<uint64_t>(gmsg->msg_control), gmsg->msg_controllen);
+            ? v->mmu_w(ctrl_ptr, g.msg_controllen)
+            : v->mmu(ctrl_ptr, g.msg_controllen);
         if(hmsg->msg_control == nullptr) { *err = -EFAULT; return false; }
     }
     return true;
+}
+
+// 限制单条 control message 的本地 bounce 缓冲上限（Linux SCM_MAX_FD=253 仅 ~1KB，
+// 默认 optmem_max 为 20KB；64KB 足以覆盖正常控制消息，同时防止 recvmmsg(vlen=1024) OOM）。
+static constexpr size_t MAX_CMSG_LEN = 64 * 1024;
+
+// 把 sendmsg/sendmmsg 的 guest cmsg 拷入本地缓冲区并改写 SCM_RIGHTS（guest fd -> host fd），
+// 避免污染 guest 缓冲且校验 cmsg_len 边界；拒绝剥离 DevFd/SignalFd 包装身份，同时把
+// shared_ptr<Fd> 钉入 pinned 保活至宿主 ::sendmsg/::sendmmsg 返回，防多线程并发 close 复号。
+// 成功返回 0；非法返回负 errno。
+static int translate_send_cmsg(PosixSyscall* self, struct msghdr& hmsg,
+                               std::vector<char>& cmsg_buf,
+                               std::vector<std::shared_ptr<Fd>>& pinned) {
+    if(hmsg.msg_control == nullptr || hmsg.msg_controllen == 0) return 0;
+    if(hmsg.msg_controllen > MAX_CMSG_LEN) return -ENOBUFS;
+    cmsg_buf.resize(hmsg.msg_controllen);
+    memcpy(cmsg_buf.data(), hmsg.msg_control, hmsg.msg_controllen);
+    hmsg.msg_control = cmsg_buf.data();
+    const char* end = cmsg_buf.data() + cmsg_buf.size();
+    for(struct cmsghdr* cmsg = CMSG_FIRSTHDR(&hmsg); cmsg; cmsg = CMSG_NXTHDR(&hmsg, cmsg)) {
+        if(cmsg->cmsg_len < CMSG_LEN(0)) return -EINVAL;
+        size_t rem = static_cast<size_t>(end - reinterpret_cast<const char*>(cmsg));
+        if(cmsg->cmsg_len > rem) return -EINVAL;
+        if(cmsg->cmsg_level != SOL_SOCKET || cmsg->cmsg_type != SCM_RIGHTS) {
+            continue;
+        }
+        int* fds = reinterpret_cast<int*>(CMSG_DATA(cmsg));
+        int nfds = static_cast<int>((cmsg->cmsg_len - CMSG_LEN(0)) / sizeof(int));
+        for(int i = 0; i < nfds; ++i) {
+            auto fd_h = self->ps->find_fd(fds[i]);
+            if(!fd_h || fd_h->host_fd() < 0) return -EBADF;
+            if(!fd_h->is_plain_host_fd()) return -EOPNOTSUPP;
+            // chroot 下禁止经 SCM_RIGHTS 转发外部继承 fd（防止宿主管道自传后剥离 external_ 标记）。
+            if(is_chroot_anchored() && fd_h->is_external_host_fd()) return -EPERM;
+            fds[i] = fd_h->host_fd();   // guest fd -> host fd
+            pinned.push_back(std::move(fd_h));
+        }
+    }
+    return 0;
 }
 
 int64_t PosixSyscall::do_sendmsg(vm* v) {
@@ -417,42 +562,19 @@ int64_t PosixSyscall::do_sendmsg(vm* v) {
     if(!translate_msghdr(v, gmsg, &hmsg, hiov, /*writable=*/false, &err)) {
         return err;
     }
-    // msg_name 的 AF_UNIX pathname 同样过 chroot 前缀转换（同 bind/connect）；
-    // haddr 需存活到 ::sendmsg 之后。
-    struct sockaddr_storage haddr;
+    HostSockaddr ha;
     if(hmsg.msg_name != nullptr && hmsg.msg_namelen > 0) {
-        socklen_t hlen = hmsg.msg_namelen;
-        const struct sockaddr* host_addr = sockaddr_to_host(
-            static_cast<const struct sockaddr*>(hmsg.msg_name), hmsg.msg_namelen, &haddr, &hlen);
-        if(host_addr == nullptr) {
-            return -EINVAL;
+        if(int rc = resolve_sockaddr(this, static_cast<const struct sockaddr*>(hmsg.msg_name),
+                                     hmsg.msg_namelen, /*for_bind=*/false, ha); rc < 0) {
+            return rc;
         }
-        hmsg.msg_name = const_cast<struct sockaddr*>(host_addr);
-        hmsg.msg_namelen = hlen;
+        hmsg.msg_name = const_cast<struct sockaddr*>(ha.ptr);
+        hmsg.msg_namelen = ha.len;
     }
-    // cmsg 缓冲区需可写（SCM_RIGHTS 要把 guest fd 改写成 host fd），但 translate_msghdr
-    // 用 mmu（只读语义）翻译的。拷一份到本地再改，避免污染 guest 的 cmsg（guest 的 fd
-    // 原样保留，重复 sendmsg 时还能用）。
     std::vector<char> cmsg_buf;
-    if(hmsg.msg_control != nullptr && hmsg.msg_controllen > 0) {
-        cmsg_buf.resize(hmsg.msg_controllen);
-        memcpy(cmsg_buf.data(), hmsg.msg_control, hmsg.msg_controllen);
-        hmsg.msg_control = cmsg_buf.data();
-        // SCM_RIGHTS: guest fd -> host fd（在本地副本上改）
-        for(struct cmsghdr* cmsg = CMSG_FIRSTHDR(&hmsg); cmsg; cmsg = CMSG_NXTHDR(&hmsg, cmsg)) {
-            if(cmsg->cmsg_level != SOL_SOCKET || cmsg->cmsg_type != SCM_RIGHTS) {
-                continue;
-            }
-            int* fds = reinterpret_cast<int*>(CMSG_DATA(cmsg));
-            int nfds = static_cast<int>((cmsg->cmsg_len - sizeof(struct cmsghdr)) / sizeof(int));
-            for(int i = 0; i < nfds; ++i) {
-                auto fd_h = ps->find_fd(fds[i]);
-                if(!fd_h) {
-                    return -EBADF;
-                }
-                fds[i] = fd_h->host_fd();   // guest fd -> host fd
-            }
-        }
+    std::vector<std::shared_ptr<Fd>> pinned_fds;
+    if(int rc = translate_send_cmsg(this, hmsg, cmsg_buf, pinned_fds); rc < 0) {
+        return rc;
     }
 
     ssize_t rc = ::sendmsg(h->host_fd(), &hmsg, arg_s32(v->r(3)));
@@ -462,35 +584,86 @@ int64_t PosixSyscall::do_sendmsg(vm* v) {
     return rc;
 }
 
-// recvmsg 收完后的 msghdr 写回（do_recvmsg / do_recvmmsg 共用）。数据/name/cmsg
-// 内核已直接写进 guest 缓冲（translate_msghdr 产出的指针直指 guest 内存），此处
-// 同步长度与标志、转换地址、登记 SCM_RIGHTS 收到的 fd。gmsg 为已映射的 guest msghdr。
-void PosixSyscall::recvmsg_writeback(struct msghdr* gmsg, struct msghdr* hmsg, int flags) {
-    // 容量取 guest 传入的 msg_namelen（此刻 gmsg 尚未被写回，仍是原值）。
-    sockaddr_to_guest(static_cast<struct sockaddr*>(hmsg->msg_name), &hmsg->msg_namelen,
-                      gmsg->msg_namelen);
-    gmsg->msg_flags = hmsg->msg_flags;
-    gmsg->msg_namelen = hmsg->msg_namelen;
-    gmsg->msg_controllen = hmsg->msg_controllen;
-    // SCM_RIGHTS: host fd -> guest fd（host 内核已在本进程安装 host fd，登记进接收方 fd 表）。
-    for(struct cmsghdr* cmsg = CMSG_FIRSTHDR(hmsg); cmsg; cmsg = CMSG_NXTHDR(hmsg, cmsg)) {
-        if(cmsg->cmsg_level != SOL_SOCKET || cmsg->cmsg_type != SCM_RIGHTS) {
-            continue;
+// recvmsg/recvmmsg 共用的本地 bounce 缓冲：
+//   - msg_name：chroot 或零长缓冲下经 host_name 承接，防短缓冲前缀泄漏与 namelen TOCTOU；
+//   - msg_control：经本地 host_control 承接，完成 SCM_RIGHTS 宿主 fd -> guest fd 翻译后再拷回
+//     guest，彻底杜绝多线程 guest 观察或篡改宿主机 fd（如劫持 g_root_fd）。
+struct RecvmsgBounce {
+    struct sockaddr* guest_name = nullptr;
+    socklen_t guest_name_cap = 0;
+    struct sockaddr_storage host_name{};
+    void* guest_control = nullptr;
+    size_t guest_control_cap = 0;
+    std::vector<char> host_control;
+
+    void prepare(struct msghdr& hmsg, bool has_name) {
+        guest_name = static_cast<struct sockaddr*>(hmsg.msg_name);
+        guest_name_cap = hmsg.msg_namelen;
+        if((guest_name != nullptr && is_chroot_anchored()) || (has_name && guest_name_cap == 0)) {
+            hmsg.msg_name = &host_name;
+            hmsg.msg_namelen = sizeof(host_name);
         }
-        int* fds = reinterpret_cast<int*>(CMSG_DATA(cmsg));
-        int nfds = static_cast<int>((cmsg->cmsg_len - sizeof(struct cmsghdr)) / sizeof(int));
-        for(int i = 0; i < nfds; ++i) {
-            int host_fd = fds[i];
-            auto handle = std::make_shared<HostFd>(host_fd);
-            // execve 按 VM fd 表的 cloexec 位关 fd，宿主侧 O_CLOEXEC 永不触发，
-            // MSG_CMSG_CLOEXEC 必须落到位上
-            if(flags & MSG_CMSG_CLOEXEC) {
-                handle->cloexec = true;
-            }
-            int new_guest = ps->fds_emplace(handle);
-            fds[i] = new_guest;   // host fd -> guest fd，写回 guest 的 cmsg 缓冲区
+        if(hmsg.msg_control != nullptr && hmsg.msg_controllen > 0) {
+            guest_control = hmsg.msg_control;
+            guest_control_cap = std::min<size_t>(hmsg.msg_controllen, MAX_CMSG_LEN);
+            host_control.resize(guest_control_cap);
+            hmsg.msg_control = host_control.data();
+            hmsg.msg_controllen = guest_control_cap;
         }
     }
+};
+
+// recvmsg 收完后的 msghdr 写回（do_recvmsg / do_recvmmsg 共用）。
+static void recvmsg_writeback(PosixSyscall* self, struct msghdr* gmsg, struct msghdr* hmsg,
+                              const RecvmsgBounce& bounce, int flags) {
+    if(hmsg->msg_name != bounce.guest_name) {
+        copy_sockaddr_to_guest(bounce.guest_name, &gmsg->msg_namelen, bounce.guest_name_cap,
+                               static_cast<struct sockaddr_storage*>(hmsg->msg_name),
+                               hmsg->msg_namelen);
+    } else {
+        gmsg->msg_namelen = hmsg->msg_namelen;
+    }
+    // SCM_RIGHTS: 在本地 host_control 上完成 host fd -> guest fd 翻译后再拷回 guest。
+    if(bounce.guest_control != nullptr && hmsg->msg_controllen > 0) {
+        size_t clen = std::min<size_t>(hmsg->msg_controllen, bounce.guest_control_cap);
+        hmsg->msg_controllen = clen;
+        const char* end = bounce.host_control.data() + clen;
+        for(struct cmsghdr* cmsg = CMSG_FIRSTHDR(hmsg); cmsg; cmsg = CMSG_NXTHDR(hmsg, cmsg)) {
+            if(cmsg->cmsg_level != SOL_SOCKET || cmsg->cmsg_type != SCM_RIGHTS ||
+               cmsg->cmsg_len < CMSG_LEN(0)) {
+                continue;
+            }
+            size_t avail = std::min<size_t>(
+                cmsg->cmsg_len, static_cast<size_t>(end - reinterpret_cast<const char*>(cmsg)));
+            if(avail < CMSG_LEN(0)) continue;
+            int* fds = reinterpret_cast<int*>(CMSG_DATA(cmsg));
+            int nfds = static_cast<int>((avail - CMSG_LEN(0)) / sizeof(int));
+            for(int i = 0; i < nfds; ++i) {
+                int host_fd = fds[i];
+                std::string p;
+                bool has_path = read_fd_path(host_fd, p);
+                bool is_fs_path = has_path && !p.empty() && p[0] == '/';
+                // 匿名内核对象（pipe:[...]、socket:[...]、anon_inode:[...]）不对应宿主文件系统路径，
+                // 不标 external_（避免 chroot 内自传管道/socket 被误拒）；反查失败按 fail-closed 标 external_。
+                bool ext = is_chroot_anchored() && (!has_path || (is_fs_path && !path_in_root(p)));
+                std::string gpath;
+                if(!ext && is_fs_path && !fd_is_unlinked_path(host_fd, p)) {
+                    gpath = guest_view(p);
+                }
+                auto handle = std::make_shared<HostFd>(host_fd, std::move(gpath), ext);
+                // execve 按 VM fd 表的 cloexec 位关 fd，宿主侧 O_CLOEXEC 永不触发，
+                // MSG_CMSG_CLOEXEC 必须落到位上
+                if(flags & MSG_CMSG_CLOEXEC) {
+                    handle->cloexec = true;
+                }
+                int new_guest = self->ps->fds_emplace(handle);
+                fds[i] = new_guest;
+            }
+        }
+        memcpy(bounce.guest_control, bounce.host_control.data(), clen);
+    }
+    gmsg->msg_flags = hmsg->msg_flags;
+    gmsg->msg_controllen = hmsg->msg_controllen;
 }
 
 int64_t PosixSyscall::do_recvmsg(vm* v) {
@@ -507,15 +680,18 @@ int64_t PosixSyscall::do_recvmsg(vm* v) {
     struct msghdr hmsg;
     std::vector<iovec> hiov;
     int64_t err;
-    if(!translate_msghdr(v, gmsg, &hmsg, hiov, /*writable=*/true, &err)) {
+    bool has_name = false;
+    if(!translate_msghdr(v, gmsg, &hmsg, hiov, /*writable=*/true, &err, &has_name)) {
         return err;
     }
+    RecvmsgBounce bounce;
+    bounce.prepare(hmsg, has_name);
     int flags = arg_s32(v->r(3));
     ssize_t rc = ::recvmsg(h->host_fd(), &hmsg, flags);
     if(rc < 0) {
         return (errno == EINTR) ? SYSCALL_RESTART : -errno;
     }
-    recvmsg_writeback(gmsg, &hmsg, flags);
+    recvmsg_writeback(this, gmsg, &hmsg, bounce, flags);
     return rc;
 }
 
@@ -557,13 +733,16 @@ int64_t PosixSyscall::do_recvmmsg(vm* v) {
         const unsigned want = std::min(chunk, vlen - base);
         std::vector<struct mmsghdr> hvec(want);
         std::vector<std::vector<iovec>> hiov(want);
+        std::vector<RecvmsgBounce> bounces(want);
         unsigned cnt = 0;
         int64_t terr = 0;
         for(unsigned j = 0; j < want; ++j) {
+            bool has_name = false;
             if(!translate_msghdr(v, &gvec[base + j].msg_hdr, &hvec[cnt].msg_hdr,
-                                 hiov[cnt], /*writable=*/true, &terr)) {
+                                 hiov[cnt], /*writable=*/true, &terr, &has_name)) {
                 break;
             }
+            bounces[cnt].prepare(hvec[cnt].msg_hdr, has_name);
             ++cnt;
         }
         // 块首条目就翻译失败：一条未收返回错误；已收若干条则按内核语义返回条数
@@ -588,7 +767,8 @@ int64_t PosixSyscall::do_recvmmsg(vm* v) {
         }
         for(int j = 0; j < n; ++j) {
             gvec[base + j].msg_len = hvec[j].msg_len;
-            recvmsg_writeback(&gvec[base + j].msg_hdr, &hvec[j].msg_hdr, cflags);
+            recvmsg_writeback(this, &gvec[base + j].msg_hdr, &hvec[j].msg_hdr,
+                              bounces[j], cflags);
         }
         got += n;
         if(cnt < want || static_cast<unsigned>(n) < cnt) {
@@ -622,9 +802,10 @@ int64_t PosixSyscall::do_sendmmsg(vm* v) {
         const unsigned want = std::min(MMSG_CHUNK, vlen - base);
         std::vector<struct mmsghdr> hvec(want);
         std::vector<std::vector<iovec>> hiov(want);
-        // sockaddr/cmsg 的改写产物需存活到 ::sendmmsg 返回
-        std::vector<struct sockaddr_storage> haddr(want);
+        // sockaddr/cmsg 的改写产物（含锚定 fd）随本块作用域存活至 ::sendmmsg 返回
+        std::vector<HostSockaddr> haddr(want);
         std::vector<std::vector<char>> cmsg_buf(want);
+        std::vector<std::shared_ptr<Fd>> pinned_fds;
         unsigned cnt = 0;
         int64_t terr = 0;
         for(unsigned j = 0; j < want; ++j) {
@@ -633,49 +814,19 @@ int64_t PosixSyscall::do_sendmmsg(vm* v) {
                                  /*writable=*/false, &terr)) {
                 break;
             }
-            // msg_name 的 AF_UNIX pathname 过 chroot 前缀转换（同 do_sendmsg）
             if(hm->msg_name != nullptr && hm->msg_namelen > 0) {
-                socklen_t hlen = hm->msg_namelen;
-                const struct sockaddr* host_addr = sockaddr_to_host(
-                    static_cast<const struct sockaddr*>(hm->msg_name),
-                    hm->msg_namelen, &haddr[cnt], &hlen);
-                if(host_addr == nullptr) {
-                    terr = -EINVAL;
+                int rc = resolve_sockaddr(this, static_cast<const struct sockaddr*>(hm->msg_name),
+                                          hm->msg_namelen, /*for_bind=*/false, haddr[cnt]);
+                if(rc < 0) {
+                    terr = rc;
                     break;
                 }
-                hm->msg_name = const_cast<struct sockaddr*>(host_addr);
-                hm->msg_namelen = hlen;
+                hm->msg_name = const_cast<struct sockaddr*>(haddr[cnt].ptr);
+                hm->msg_namelen = haddr[cnt].len;
             }
-            // cmsg 本地副本上改写 SCM_RIGHTS guest fd -> host fd（同 do_sendmsg）
-            if(hm->msg_control != nullptr && hm->msg_controllen > 0) {
-                cmsg_buf[cnt].resize(hm->msg_controllen);
-                memcpy(cmsg_buf[cnt].data(), hm->msg_control, hm->msg_controllen);
-                hm->msg_control = cmsg_buf[cnt].data();
-                bool bad_fd = false;
-                for(struct cmsghdr* cmsg = CMSG_FIRSTHDR(hm); cmsg;
-                    cmsg = CMSG_NXTHDR(hm, cmsg)) {
-                    if(cmsg->cmsg_level != SOL_SOCKET || cmsg->cmsg_type != SCM_RIGHTS) {
-                        continue;
-                    }
-                    int* fds = reinterpret_cast<int*>(CMSG_DATA(cmsg));
-                    int nfds = static_cast<int>(
-                        (cmsg->cmsg_len - sizeof(struct cmsghdr)) / sizeof(int));
-                    for(int k = 0; k < nfds; ++k) {
-                        auto fd_h = ps->find_fd(fds[k]);
-                        if(!fd_h) {
-                            bad_fd = true;
-                            break;
-                        }
-                        fds[k] = fd_h->host_fd();
-                    }
-                    if(bad_fd) {
-                        break;
-                    }
-                }
-                if(bad_fd) {
-                    terr = -EBADF;
-                    break;
-                }
+            if(int rc = translate_send_cmsg(this, *hm, cmsg_buf[cnt], pinned_fds); rc < 0) {
+                terr = rc;
+                break;
             }
             ++cnt;
         }
@@ -762,24 +913,16 @@ int64_t PosixSyscall::do_getsockopt(vm* v) {
 // getsockname / getpeername：addr 缓冲区按入参 *addrlen 容量映射（而非固定
 // sizeof(struct sockaddr)=16B）。否则 AF_UNIX（sockaddr_un=110B）等大地址族会让
 // host 内核按 *addrlen 写越界。模式同 do_accept4。
-static inline int64_t do_sockname_common(vm* v, PosixSyscall* self, int host_fd,
+static inline int64_t do_sockname_common(vm* v, int host_fd,
         int (*host_call)(int, struct sockaddr*, socklen_t*)) {
-    socklen_t* addrlen = static_cast<socklen_t*>(v->mmu_w(v->r(3), sizeof(socklen_t)));
-    if(addrlen == nullptr) {
-        return -EFAULT;
+    GuestSockaddrOut out;
+    if(int rc = out.init(v, v->r(2), v->r(3), /*require_addr=*/true); rc < 0) {
+        return rc;
     }
-    socklen_t curlen = *addrlen;   // 入参：缓冲区容量
-    struct sockaddr* addr = nullptr;
-    if(curlen > 0) {
-        addr = static_cast<struct sockaddr*>(v->mmu_w(v->r(2), curlen));
-        if(addr == nullptr) {
-            return -EFAULT;
-        }
-    }
-    if(host_call(host_fd, addr, addrlen) < 0) {
+    if(host_call(host_fd, out.ptr(), out.len_ptr()) < 0) {
         return -errno;
     }
-    self->sockaddr_to_guest(addr, addrlen, curlen);
+    out.finish();
     return 0;
 }
 
@@ -788,7 +931,7 @@ int64_t PosixSyscall::do_getsockname(vm* v) {
     if(!h) {
         return -EBADF;
     }
-    return do_sockname_common(v, this, h->host_fd(), ::getsockname);
+    return do_sockname_common(v, h->host_fd(), ::getsockname);
 }
 
 int64_t PosixSyscall::do_getpeername(vm* v) {
@@ -796,7 +939,7 @@ int64_t PosixSyscall::do_getpeername(vm* v) {
     if(!h) {
         return -EBADF;
     }
-    return do_sockname_common(v, this, h->host_fd(), ::getpeername);
+    return do_sockname_common(v, h->host_fd(), ::getpeername);
 }
 
 // ===========================================================================

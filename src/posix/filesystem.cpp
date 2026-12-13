@@ -1,4 +1,5 @@
 #include "posix_internal.h"
+#include "root_fs.h"
 
 // 从 guest 地址空间读出一个 NUL 结尾字符串（最多 max_len 字节）。
 bool PosixSyscall::read_c_string(vm* v, uint64_t addr, std::string& out, size_t max_len) {
@@ -56,13 +57,15 @@ std::string PosixSyscall::guest_abs_path(const std::string& path, int dirfd) {
         // 绝对路径忽略 dirfd（Linux openat 语义：绝对路径不看 dirfd）。
         guest_abs = input.lexically_normal().string();
     } else {
-        // 相对路径：dirfd != AT_FDCWD 时取 fd 对应的 guest 视角目录作 base
-        // fd 无 path 时退化为相对 cwd。
-        std::string base = ps->cwd.empty() ? std::string("/") : ps->cwd;
+        // 相对路径：dirfd != AT_FDCWD 时取 fd 对应的 guest 视角目录作 base；
+        // fd 无有效路径（已删除目录 / 外部 stdio / 管道等）返回空串令调用方报 ENOENT，不回退 cwd。
+        std::string base = current_cwd();
         if(dirfd != AT_FDCWD) {
-            if(auto h = ps->find_fd(dirfd); h && !h->path.empty()) {
-                base = h->path;
+            auto h = ps->find_fd(dirfd);
+            if(!h || h->path.empty()) {
+                return {};
             }
+            base = h->path;
         }
         guest_abs = (std::filesystem::path(base) / input).lexically_normal().string();
     }
@@ -116,7 +119,8 @@ int64_t PosixSyscall::do_linkat(vm* v) {
     int olddirfd = arg_s32(v->r(1));
     int newdirfd = arg_s32(v->r(3));
     int flags = arg_s32(v->r(5));
-    if(olddirfd != AT_FDCWD && !ps->find_fd(olddirfd)) {
+    auto oldh = (olddirfd != AT_FDCWD) ? ps->find_fd(olddirfd) : nullptr;
+    if(olddirfd != AT_FDCWD && !oldh) {
         return -EBADF;
     }
     if(newdirfd != AT_FDCWD && !ps->find_fd(newdirfd)) {
@@ -127,8 +131,20 @@ int64_t PosixSyscall::do_linkat(vm* v) {
     if(!read_c_string(v, v->r(2), oldpath, 4096) || !read_c_string(v, v->r(4), newpath, 4096)) {
         return -EFAULT;
     }
-    auto oldp = ResolvePath(this, guest_abs_path(oldpath, olddirfd));
     auto newp = ResolvePath(this, guest_abs_path(newpath, newdirfd));
+    if(oldpath.empty() && (flags & AT_EMPTY_PATH)) {
+        if(flags & ~(AT_SYMLINK_FOLLOW | AT_EMPTY_PATH)) {
+            return -EINVAL;
+        }
+        if(olddirfd == AT_FDCWD) {
+            return ResolvePath(this, current_cwd())->link(*newp, flags & ~AT_EMPTY_PATH);
+        }
+        if(!oldh->is_mutable_host_fd()) {
+            return -EXDEV;
+        }
+        return host_link_from_fd(oldh->host_fd(), *newp);
+    }
+    auto oldp = ResolvePath(this, guest_abs_path(oldpath, olddirfd));
     return oldp->link(*newp, flags);
 }
 
@@ -154,7 +170,8 @@ int64_t PosixSyscall::do_renameat2(vm* v) {
 
 int64_t PosixSyscall::do_readlinkat(vm* v) {
     int dirfd = arg_s32(v->r(1));
-    if(dirfd != AT_FDCWD && !ps->find_fd(dirfd)) {
+    auto h = (dirfd != AT_FDCWD) ? ps->find_fd(dirfd) : nullptr;
+    if(dirfd != AT_FDCWD && !h) {
         return -EBADF;
     }
     std::string path;
@@ -165,6 +182,15 @@ int64_t PosixSyscall::do_readlinkat(vm* v) {
     char* buf = (char*)v->mmu_w(v->r(3), bufsiz);
     if(buf == nullptr) {
         return -EFAULT;
+    }
+    // 空路径名 + dirfd（内核 readlinkat 对 O_PATH|O_NOFOLLOW 符号链接 fd 的特例，
+    // 无需 flag）：直接对 host fd 读 target。chroot 锚定层的 readlink 即以此形式
+    // 穿透 VM 边界（嵌套时经外层到达此处）。
+    if(path.empty() && dirfd != AT_FDCWD) {
+        int hfd = h->host_fd();
+        if(hfd < 0) return -EINVAL;
+        ssize_t rc = ::readlinkat(hfd, "", buf, bufsiz);
+        return rc < 0 ? -errno : rc;
     }
     // readlink 由 Path 统一分发：/proc 符号链接（magic + LinkGen）bpfvm 自决目标，
     // 其余走 host readlink（直写 buf）。dirfd 与 path 在 guest_abs_path 内合成 guest 绝对路径。
@@ -202,7 +228,7 @@ int64_t PosixSyscall::do_getcwd(vm* v) {
     if(buf == nullptr) {
         return -EFAULT;
     }
-    std::string path = ps->cwd.empty() ? "/" : ps->cwd;
+    std::string path = current_cwd();
     if(size <= path.size()) {
         return -ERANGE;
     }
@@ -212,7 +238,8 @@ int64_t PosixSyscall::do_getcwd(vm* v) {
 
 int64_t PosixSyscall::do_statx(vm* v) {
     int dirfd = arg_s32(v->r(1));
-    if(dirfd != AT_FDCWD && !ps->find_fd(dirfd)) {
+    auto h = (dirfd != AT_FDCWD) ? ps->find_fd(dirfd) : nullptr;
+    if(dirfd != AT_FDCWD && !h) {
         return -EBADF;
     }
     std::string path;
@@ -231,14 +258,27 @@ int64_t PosixSyscall::do_statx(vm* v) {
     if(out == nullptr) {
         return -EFAULT;
     }
-    // AT_EMPTY_PATH（或 path 为空）+ 有效 dirfd：纯 fd 操作（fstat 语义）。
-    // 经 Fd::fstatx 多态分发：HostFd 透传 host statx（socket fd 也正确返回 S_IFSOCK），
-    if(dirfd != AT_FDCWD && (flags & AT_EMPTY_PATH)) {
-        auto h = ps->find_fd(dirfd);
-        if(!h) return -EBADF;
+    // 空路径名 + AT_EMPTY_PATH：AT_FDCWD 作用于 cwd，否则对 dirfd 的 inode 取属性（fstat 语义）。
+    if(path.empty() && (flags & AT_EMPTY_PATH)) {
+        if(!h) {
+            return ResolvePath(this, current_cwd())->statx(out, mask, flags & ~AT_EMPTY_PATH);
+        }
         return h->fstatx(out, mask, flags);
     }
     return ResolvePath(this, guest_abs_path(path, dirfd))->statx(out, mask, flags);
+}
+
+int64_t PosixSyscall::do_fchmod(vm* v) {
+    int fd = arg_s32(v->r(1));
+    auto h = ps->find_fd(fd);
+    if(!h) {
+        return -EBADF;
+    }
+    mode_t mode = (mode_t)arg_u32(v->r(2));
+    if(!h->is_mutable_host_fd()) {
+        return -EROFS;
+    }
+    return ::fchmod(h->host_fd(), mode) == -1 ? -errno : 0;
 }
 
 int64_t PosixSyscall::do_fchmodat(vm* v) {
@@ -251,13 +291,14 @@ int64_t PosixSyscall::do_fchmodat(vm* v) {
         return -EFAULT;
     }
     mode_t mode = (mode_t)arg_u32(v->r(3));
-    int flags = arg_s32(v->r(4));
-    return ResolvePath(this, guest_abs_path(path, dirfd))->chmod(mode, flags);
+    // Linux SYS_fchmodat 严格 3 参（无 flags，不读 r(4)）。
+    return ResolvePath(this, guest_abs_path(path, dirfd))->chmod(mode);
 }
 
 int64_t PosixSyscall::do_utimensat(vm* v) {
     int dirfd = arg_s32(v->r(1));
-    if(dirfd != AT_FDCWD && !ps->find_fd(dirfd)) {
+    auto h = (dirfd != AT_FDCWD) ? ps->find_fd(dirfd) : nullptr;
+    if(dirfd != AT_FDCWD && !h) {
         return -EBADF;
     }
 
@@ -269,6 +310,9 @@ int64_t PosixSyscall::do_utimensat(vm* v) {
 
     uint64_t times_addr = v->r(3);
     int flags = arg_s32(v->r(4));
+    if(flags & ~(AT_EMPTY_PATH | AT_SYMLINK_NOFOLLOW)) {
+        return -EINVAL;
+    }
 
     struct timespec pts[2];
     struct timespec* times_ptr = nullptr;
@@ -285,27 +329,55 @@ int64_t PosixSyscall::do_utimensat(vm* v) {
         times_ptr = pts;
     }
 
-    // path=NULL -> 纯 fd 形式（内核：utimensat(fd,NULL,...) == futimens(fd)）
-    // dirfd 顶部已校验有效；AT_FDCWD 时无 fd 可作用 -> EFAULT（utimensat 语义）。
-    if(!has_path) {
-        if(dirfd == AT_FDCWD) return -EFAULT;
-        auto h = ps->find_fd(dirfd);
-        if(!h) return -EBADF;
-        return h->futimens(times_ptr, flags);
+    // path=NULL 或空串+AT_EMPTY_PATH -> 纯 fd 形式（内核：utimensat(fd,NULL,...) ==
+    // futimens(fd)，flags 必须为 0；空串形式需 AT_EMPTY_PATH，dirfd==AT_FDCWD 作用于 cwd）。
+    if(!has_path || (path.empty() && (flags & AT_EMPTY_PATH))) {
+        if(!has_path && flags != 0) {
+            return -EINVAL;
+        }
+        if(dirfd == AT_FDCWD) {
+            if(!has_path) return -EFAULT;
+            return ResolvePath(this, current_cwd())->utimens(times_ptr, flags & ~AT_EMPTY_PATH);
+        }
+        return h->futimens(times_ptr, has_path ? AT_EMPTY_PATH : 0);
     }
     return ResolvePath(this, guest_abs_path(path, dirfd))->utimens(times_ptr, flags);
 }
 
-int64_t PosixSyscall::do_faccessat(vm* v) {
+int64_t PosixSyscall::faccessat_impl(vm* v, int flags) {
     int dirfd = arg_s32(v->r(1));
     std::string path;
     if(!read_c_string(v, v->r(2), path, 4096)) {
         return -EFAULT;
     }
     int mode = arg_s32(v->r(3));
-    int flags = arg_s32(v->r(4));
-    if(dirfd != AT_FDCWD && !ps->find_fd(dirfd)) {
+    if((flags & ~(AT_EACCESS | AT_SYMLINK_NOFOLLOW | AT_EMPTY_PATH)) ||
+       (mode & ~(R_OK | W_OK | X_OK))) {
+        return -EINVAL;
+    }
+    auto h = (dirfd != AT_FDCWD) ? ps->find_fd(dirfd) : nullptr;
+    if(dirfd != AT_FDCWD && !h) {
         return -EBADF;
     }
+    // 空路径名 + AT_EMPTY_PATH（faccessat2 语义）：AT_FDCWD 作用于 cwd，否则对 dirfd 判权。
+    if(path.empty() && (flags & AT_EMPTY_PATH)) {
+        if(dirfd == AT_FDCWD) {
+            return ResolvePath(this, current_cwd())->access(mode, flags & ~AT_EMPTY_PATH);
+        }
+        int hfd = h->host_fd();
+        if(hfd < 0) {
+            return h->path.empty() ? 0 : ResolvePath(this, h->path)->access(mode, flags & ~AT_EMPTY_PATH);
+        }
+        return sys_faccessat2(hfd, "", mode, flags) == -1 ? -errno : 0;
+    }
     return ResolvePath(this, guest_abs_path(path, dirfd))->access(mode, flags);
+}
+
+int64_t PosixSyscall::do_faccessat(vm* v) {
+    // Linux SYS_faccessat 严格 3 参（无 flags，不读 r(4)）。
+    return faccessat_impl(v, 0);
+}
+
+int64_t PosixSyscall::do_faccessat2(vm* v) {
+    return faccessat_impl(v, arg_s32(v->r(4)));
 }

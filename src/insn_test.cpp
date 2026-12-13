@@ -29,7 +29,6 @@ struct vmOptions option = {
     .argv = {},
     .envp = {},
     .sys = std::make_shared<EmptySyscall>(),
-    .root = {},
 };
 
 struct vmOptions posix_option = {
@@ -38,7 +37,6 @@ struct vmOptions posix_option = {
     .argv = {},
     .envp = {},
     .sys = std::make_shared<PosixSyscall>(),
-    .root = {},
 };
 
 bool load_program_to_vm(std::shared_ptr<vm> ebpf_vm, const bpf_insn* instructions, size_t num_instructions, uint64_t paddr = 0x1000) {

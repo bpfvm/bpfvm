@@ -35,45 +35,13 @@ memmap memmap::static_map(void* addr, size_t size, uint64_t paddr, std::string p
 
 
 // ===== 库搜索 =====
-// 运行期 loader 的 chroot 根（由 main.cpp --root 经 set_loader_root 注入；默认空 = 宿主路径）。
-// 非空时 find_library 会在 root 内补搜，使动态主程序的 PT_INTERP 在 rootfs 内可定位。
-static std::string g_loader_root;
-
-void set_loader_root(const std::string& root) {
-    // realpath 规范化：与 PosixSyscall::init 里 ps->root 的来源保持一致（都经 realpath），
-    // 否则 guest_view 的前缀剥除会因相对路径/符号链接不匹配而失效，泄漏宿主绝对路径。
-    if (const char* rp = realpath(root.c_str(), nullptr)) {
-        g_loader_root = rp;
-        free((void*)rp);
-    } else {
-        g_loader_root = root;
-    }
-    if (!g_loader_root.empty() && g_loader_root.back() == '/') {
-        g_loader_root.pop_back();
-    }
-}
-
-std::string guest_view(const std::string& host_path) {
-    if (g_loader_root.empty()) return host_path;
-    if (host_path == g_loader_root) return "/";
-    const std::string prefix = g_loader_root + "/";
-    if (host_path.compare(0, prefix.size(), prefix) == 0) {
-        return "/" + host_path.substr(prefix.size());
-    }
-    return host_path;
-}
 
 static std::vector<std::string> default_lib_search_dirs() {
-    std::vector<std::string> dirs;
-    dirs.push_back("lib");
-    dirs.push_back(".");
-    // chroot 模式：在 rootfs 内补搜标准 lib 目录（优先于宿主，因 interp 在 rootfs 内）。
-    if (!g_loader_root.empty()) {
-        dirs.insert(dirs.begin(), g_loader_root + "/lib");
-        dirs.insert(dirs.begin(), g_loader_root + "/lib64");
-        dirs.insert(dirs.begin(), g_loader_root);
+    // chroot 模式：目录一律 guest 视角（open_in_root 以 root_fd 为根，无需重复 "lib"/"."）。
+    if (is_chroot_anchored()) {
+        return {"/", "/lib64", "/lib"};
     }
-    return dirs;
+    return {"lib", "."};
 }
 
 // 从 envp（key->value）解析 LD_LIBRARY_PATH，按 ':' 拆成目录列表。
@@ -89,16 +57,29 @@ std::vector<std::string> lib_search_dirs_from_envp(const std::map<std::string, s
     return dirs;
 }
 
+// guest 视角路径可读性探测：chroot 模式经 open_in_root(O_PATH) 钳制解析后再判权，
+// 非 chroot 即宿主路径 access。
+static bool guest_path_readable(const std::string& guest_path) {
+    if (is_chroot_anchored()) {
+        ScopedFd fd(open_in_root(guest_path.c_str(), O_PATH | O_CLOEXEC, 0));
+        return fd && sys_faccessat2(fd.get(), "", R_OK, AT_EMPTY_PATH) == 0;
+    }
+    return access(guest_path.c_str(), R_OK) == 0;
+}
+
 std::string find_library(const std::vector<std::string>& extra_dirs, const std::string& name) {
+    auto join = [&](const std::string& d) {
+        return (d == "/") ? ("/" + name) : (d + "/" + name);
+    };
     for (const auto& d : extra_dirs) {
-        std::string p = d + "/" + name;
-        if (access(p.c_str(), R_OK) == 0) return p;
+        std::string p = join(d);
+        if (guest_path_readable(p)) return p;
     }
     for (const auto& d : default_lib_search_dirs()) {
-        std::string p = d + "/" + name;
-        if (access(p.c_str(), R_OK) == 0) return p;
+        std::string p = join(d);
+        if (guest_path_readable(p)) return p;
     }
-    if (access(name.c_str(), R_OK) == 0) return name;
+    if (guest_path_readable(name)) return name;
     return "";
 }
 
@@ -291,16 +272,18 @@ ElfLoadInfo load_elf_ldso(ElfFile& main_ef, const char* interp_path,
         // interp（动态链接器）找不到：对 guest 而言是程序所需的解释器不存在 -> ENOENT。
         return fail(ENOENT);
     }
-    int ldso_fd = open(ldso_path.c_str(), O_RDONLY);
+    // chroot 模式下 ldso_path 是 guest 视角（find_library 返回），经 rootfd 锚定打开；
+    // 非 chroot 模式退化为宿主路径 open。
+    int ldso_fd = open_in_root(ldso_path.c_str(), O_RDONLY, 0);
     if (ldso_fd < 0) {
-        std::cerr << "[load_elf] failed to open ldso: " << guest_view(ldso_path) << ": " << strerror(errno) << "\n";
+        std::cerr << "[load_elf] failed to open ldso: " << ldso_path << ": " << strerror(errno) << "\n";
         return fail(errno ? errno : ENOENT);
     }
     Elf64_Ehdr ldso_ehdr;
     const char* err_reason = nullptr;
     if (!read_ehdr(ldso_fd, ldso_ehdr, err_reason)) {
         std::cerr << "[load_elf] failed to read ldso ehdr (" << err_reason << "): "
-                  << guest_view(ldso_path) << "\n";
+                  << ldso_path << "\n";
         close(ldso_fd);
         return fail(ENOEXEC);
     }
@@ -309,8 +292,10 @@ ElfLoadInfo load_elf_ldso(ElfFile& main_ef, const char* interp_path,
     opened.push_back({ldso_fd, ldso_fd});
 
     // 地址分配 + 段布局：主程序（elves[0]）+ ldso（elves[1]），都按 ET_DYN PIE 分配。
+    std::string ldso_canon;
+    bool ldso_has_canon = read_fd_path(ldso_fd, ldso_canon);
     std::vector<ElfFile> elves = {{main_ef.path, main_ef.ehdr, main_ef.fd},
-                                  {ldso_path, ldso_ehdr, ldso_fd}};
+                                  {ldso_has_canon ? ldso_canon : ldso_path, ldso_ehdr, ldso_fd}};
     uint64_t next_alloc = 0x40000000ULL;
     std::vector<uint64_t> load_base(elves.size(), 0);
     std::vector<Seg> segs;
@@ -330,7 +315,7 @@ ElfLoadInfo load_elf_ldso(ElfFile& main_ef, const char* interp_path,
         memmap m;
         if (!map_segment(s, elves[s.file_idx], m)) return fail(ENOEXEC);
         m.flags = s.flags | PF_W;
-        m.path = guest_view(elves[s.file_idx].path);
+        m.path = (s.file_idx == 0 || ldso_has_canon) ? guest_view(elves[s.file_idx].path) : elves[s.file_idx].path;
         add(std::move(m));
     }
 
@@ -410,7 +395,7 @@ ElfLoadInfo load_elf(int main_fd, const char* path, std::function<void(memmap&&)
     for (const auto& s : segs) {
         memmap m;
         if (!map_segment(s, elves[s.file_idx], m)) return fail(ENOEXEC);
-        m.path = guest_view(elves[s.file_idx].path);
+        m.path = guest_view(elves[0].path);
         add(std::move(m));
     }
 

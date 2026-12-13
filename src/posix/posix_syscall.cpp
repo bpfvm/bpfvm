@@ -1,4 +1,5 @@
 #include "posix_internal.h"
+#include "root_fs.h"
 #include "pty.h"
 #include <sys/resource.h>
 
@@ -56,40 +57,36 @@ void PosixSyscall::init(const std::shared_ptr<vm>& v){
         tty->owner_ = session.get();
         tty->fg_pgrp.store(pgrp->pgid);
         session->ctty = tty;
-        // 控制终端登记进 /dev/pts 注册表（与真实 devpts 一致）。
+        // 控制终端登记进 /dev/pts 注册表（与真实 devpts 一致），并记录 guest 路径供
+        // chroot 下 /proc/self/fd/0 与 ttyname(0) 返回 /dev/pts/<ptn>。
+        std::string pts_path = (pty->ptn() >= 0) ? ("/dev/pts/" + std::to_string(pty->ptn())) : std::string();
         dev_ptmx_register(pty->ptn(), tty);
         ps->fds_mutate([&](SharedState::FdMap& m){
-            m.emplace(0, std::make_shared<DevFd>(dup(slave_fd), "", tty));
-            m.emplace(1, std::make_shared<DevFd>(dup(slave_fd), "", tty));
-            m.emplace(2, std::make_shared<DevFd>(dup(slave_fd), "", tty));
+            m.emplace(0, std::make_shared<DevFd>(dup(slave_fd), pts_path, tty));
+            m.emplace(1, std::make_shared<DevFd>(dup(slave_fd), pts_path, tty));
+            m.emplace(2, std::make_shared<DevFd>(dup(slave_fd), pts_path, tty));
         });
         close(slave_fd);
     } else {
+        // 继承的宿主 stdio（含宿主重定向文件/管道/socket）在 chroot 下统一标为 external_。
+        auto wrap_stdio = [](int std_fd) {
+            int duped = dup(std_fd);
+            bool ext = is_chroot_anchored() && duped >= 0 && !fd_in_root(duped);
+            return std::make_shared<HostFd>(duped, "", ext);
+        };
         ps->fds_mutate([&](SharedState::FdMap& m){
-            m.emplace(0, std::make_shared<HostFd>(dup(STDIN_FILENO)));
-            m.emplace(1, std::make_shared<HostFd>(dup(STDOUT_FILENO)));
-            m.emplace(2, std::make_shared<HostFd>(dup(STDERR_FILENO)));
+            m.emplace(0, wrap_stdio(STDIN_FILENO));
+            m.emplace(1, wrap_stdio(STDOUT_FILENO));
+            m.emplace(2, wrap_stdio(STDERR_FILENO));
         });
     }
-    if(!ps->root.empty()) {
-        return;
-    }
-    const char* rp = realpath(options(v.get()).root.c_str(), nullptr);
-    if(rp == nullptr) {
-        ps->root = "/";
-    } else {
-        ps->root = rp;
-        free((void*)rp);
+    if(is_chroot_anchored()) {
         ps->cwd = "/";
     }
-    // /proc 进程标识：从 argv[0] 用 guest_abs_path 算 guest 视角 exe 绝对路径
+    // /proc 进程标识：从 img->exe 用 guest_view 算 guest 视角 exe 绝对路径
     // 只有 pid 1 走到这里；fork 子进程经 ps 整体拷贝（exe_path）+ comm_ 拷贝继承。
     if(auto img = v->image()) {
-        if(ps->root.empty() || ps->root == "/") {
-            ps->exe_path = img->exe;
-        } else {
-            ps->exe_path = ( "/" / std::filesystem::relative(img->exe, ps->root)).string();
-        }
+        ps->exe_path = guest_view(img->exe);
         comm_ = make_comm(ps->exe_path);
     }
 }
@@ -434,9 +431,11 @@ int64_t (PosixSyscall::syscall)(vm* v, uint32_t call) {
     case BPF_SYS_LINKAT:     return do_linkat(v);
     case BPF_SYS_RENAMEAT2:  return do_renameat2(v);
     case BPF_SYS_READLINKAT: return do_readlinkat(v);
+    case BPF_SYS_FCHMOD:     return do_fchmod(v);
     case BPF_SYS_FCHMODAT:   return do_fchmodat(v);
     case BPF_SYS_UTIMENSAT:  return do_utimensat(v);
     case BPF_SYS_FACCESSAT:  return do_faccessat(v);
+    case BPF_SYS_FACCESSAT2: return do_faccessat2(v);
     case BPF_SYS_FCHDIR:     return do_fchdir(v);
     case BPF_SYS_GETCWD:     return do_getcwd(v);
     case BPF_SYS_UMASK:      return do_umask(v);

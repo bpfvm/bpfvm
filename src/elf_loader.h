@@ -3,7 +3,8 @@
 //
 // ld_main（构建期 -l 解析）和 VM（运行期加载 ELF）共用。
 //
-// 搜索顺序：命令行 -L 目录 -> LD_LIBRARY_PATH -> 内置默认（lib, .；chroot --root 模式额外补搜 root/lib64, root/lib, root）
+// 搜索顺序：命令行 -L 目录 -> LD_LIBRARY_PATH -> 内置默认（非 chroot 为 lib, .；
+// chroot --root 模式为 guest 视角 /, /lib64, /lib，经 open_in_root 探测）
 //
 
 #ifndef ELF_LOADER_H
@@ -16,6 +17,7 @@
 #include <string>
 #include <sys/mman.h>
 #include <vector>
+#include "root_fs.h"
 
 // unique_ptr deleter：own=true 时 munmap；也用作 CoW 共享页的 deleter。
 struct DataDeleter {
@@ -47,8 +49,9 @@ struct memmap {
     static memmap static_map(void* addr, size_t size, uint64_t paddr, std::string path_ = "");
 };
 
-// 在 extra_dirs + 默认路径里找 name（dir + "/" + name）。
-// name 若是绝对路径或当前目录可直接访问的文件，原样返回。找不到返回空串。
+// 在 extra_dirs + 默认路径里找 name（dir + "/" + name），找不到再看 name 本身
+// （绝对路径/当前目录文件）。探测与打开按当前模式解析（chroot 下 rootfd 锚定，
+// 见 guest_path_readable/open_in_root），返回 guest 视角路径。找不到返回空串。
 std::string find_library(const std::vector<std::string>& extra_dirs, const std::string& name);
 
 // 从 envp（key->value）里解析 LD_LIBRARY_PATH，按 ':' 拆成目录列表。
@@ -56,16 +59,6 @@ std::string find_library(const std::vector<std::string>& extra_dirs, const std::
 // execve 的 envp），由本函数取出影响库搜索的变量。当前仅 LD_LIBRARY_PATH，便于
 // 将来扩展（LD_PRELOAD 等）。
 std::vector<std::string> lib_search_dirs_from_envp(const std::map<std::string, std::string>& envp);
-
-// 设定运行期 loader 的 chroot 根目录（--root）。非空时 find_library 的默认搜索路径
-// 与 load_elf_ldso 的 ldso 查找会在 root 内（root/lib、root/lib64 ...）补搜，使动态主程序
-// 的 PT_INTERP（/lib/ld-bpf.so）在 rootfs 内可被定位。仅 bpfvm 运行时调用；bpfvm-ld 不调。
-void set_loader_root(const std::string& root);
-
-// 把宿主路径转回 guest 视角路径（剥掉 --root 前缀），用于诊断输出：chroot 模式下诊断
-// 信息会进入 guest 可见 stderr，不能泄漏 root 的宿主绝对路径（如 /home/.../root/bin/ls）。
-// 非 chroot 模式或非 root 前缀开头的路径（如宿主搜索到的 .so）原样返回。
-std::string guest_view(const std::string& host_path);
 
 // 主程序加载结果：除入口地址外，还带 auxv 启动所需的信息（musl/glibc 的
 // __init_tls 靠 AT_PHDR/AT_PHENT/AT_PHNUM/AT_ENTRY 定位 program headers 与 TLS）。

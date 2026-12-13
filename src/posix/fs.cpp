@@ -13,6 +13,7 @@
 //
 
 #include "posix_internal.h"
+#include "root_fs.h"
 #include <sys/syscall.h>
 #include <stdlib.h>
 #include <fcntl.h>
@@ -23,8 +24,8 @@
 
 // ptmx 注册表：已分配的 host pty 按 pts 编号(=TIOCGPTN)索引到 GuestTty。来源两类：
 // guest open("/dev/ptmx") 合成、PTY 模式的初始控制终端（dev_ptmx_register）。
-// open("/dev/pts/N") 与 /dev/pts 目录列举都查此表。条目随最后一个 master fd 关闭而
-// 摘除（DevFd::on_close，对齐 devpts：master 关即删节点，已开的 slave fd 不受影响）；
+// open("/dev/pts/N") 与 /dev/pts 目录列举都查此表。条目随最后一个 master fd 销毁而
+// 摘除（PtySide::~PtySide()，对齐 devpts：master 关即删节点，已开的 slave fd 不受影响）；
 // 初始 ctty 的 master 由 pump 线程持有一生，永不摘除。
 static std::unordered_map<int, std::shared_ptr<GuestTty>> ptmx_registry;
 static std::mutex ptmx_registry_mutex;
@@ -88,14 +89,23 @@ ssize_t HostFd::getdents64(void* buf, size_t count) {
     return rc;
 }
 
-// 裸 statx 的平台适配原语（Android bionic 无 statx wrapper，走 SYS_statx 直调），
-// 全文件唯一的 __ANDROID__ 守卫。参数序同 statx(2)。
+// 裸 statx / renameat2 的平台适配原语（Android bionic 无对应 wrapper，直调 SYS_*）。
 static int statx_raw(int dirfd, const char* path, int flags, unsigned int mask,
                      struct statx* stx) {
 #if defined(__ANDROID__)
     int rc = (int)::syscall(SYS_statx, dirfd, path, flags, mask, stx);
 #else
     int rc = ::statx(dirfd, path, flags, mask, stx);
+#endif
+    return rc == -1 ? -errno : 0;
+}
+
+static int renameat2_raw(int olddirfd, const char* oldpath, int newdirfd,
+                         const char* newpath, unsigned int flags) {
+#if defined(__ANDROID__)
+    int rc = (int)::syscall(SYS_renameat2, olddirfd, oldpath, newdirfd, newpath, flags);
+#else
+    int rc = ::renameat2(olddirfd, oldpath, newdirfd, newpath, flags);
 #endif
     return rc == -1 ? -errno : 0;
 }
@@ -112,18 +122,30 @@ int HostFd::fstatx(struct statx* stx, unsigned int mask, int /*flags*/) {
 }
 
 int HostFd::ftruncate(off_t len) {
+    // chroot 下外部 O_APPEND fd（如 >> /host/log）禁止截断（与 F_SETFL / ProcPath::open 对称）。
+    if(is_chroot_anchored() && external_) {
+        int cur = ::fcntl(fd_, F_GETFL);
+        if(cur >= 0 && (cur & O_APPEND)) return -EPERM;
+    }
     int rc = ::ftruncate(fd_, len);
     return rc == -1 ? -errno : 0;
 }
 
-int HostFd::fchmod(mode_t mode) {
-    int rc = ::fchmod(fd_, mode);
-    return rc == -1 ? -errno : 0;
+bool fd_is_unlinked_path(int fd, const std::string& raw_path) {
+    if(!raw_path.ends_with(" (deleted)")) return false;
+    struct statx stx;
+    return statx_fd(fd, &stx, STATX_NLINK) == 0 && stx.stx_nlink == 0;
 }
 
-int HostFd::futimens(const struct timespec times[2], int /*flags*/) {
-    // AT_SYMLINK_NOFOLLOW 对 fd 形式无意义（fd 不可能是符号链接本身），host futimens 无 flags 参数。
-    int rc = ::futimens(fd_, times);
+bool HostFd::is_mutable_host_fd() const {
+    return fd_ >= 0 && is_plain_host_fd() && !external_ && !is_dev(path);
+}
+
+int HostFd::futimens(const struct timespec times[2], int flags) {
+    if(!is_mutable_host_fd()) return -EROFS;
+    // 空路径名形式接受 O_PATH fd（chroot 锚定层依赖此穿透）；NULL 形式走 futimens。
+    int rc = (flags & AT_EMPTY_PATH) ? ::utimensat(fd_, "", times, AT_EMPTY_PATH)
+                                     : ::futimens(fd_, times);
     return rc == -1 ? -errno : 0;
 }
 
@@ -131,7 +153,7 @@ std::shared_ptr<Fd> HostFd::clone() const {
     // host dup 得独立 host fd；cloexec 不复制（由调用方按需设置，与 dup 语义一致）。
     int new_fd = ::dup(fd_);
     if(new_fd < 0) return nullptr;
-    return std::make_shared<HostFd>(new_fd, path);
+    return std::make_shared<HostFd>(new_fd, path, external_);
 }
 
 // host_path 由调用方拼好；DevFd::open 委托开标准设备时直接用 /dev/null 等绝对路径，不经 chroot。
@@ -244,17 +266,18 @@ std::shared_ptr<Fd> DevFd::clone() const {
     return std::make_shared<DevFd>(new_fd, path, tty_, master_token_);
 }
 
+PtySide::~PtySide() {
+    // 最后一个 master fd 销毁后自动摘除 /dev/pts 注册表条目（shared_ptr 原子计数保证仅执行一次）。
+    if(ptn >= 0) {
+        std::lock_guard<std::mutex> lk(ptmx_registry_mutex);
+        ptmx_registry.erase(ptn);
+    }
+}
+
 void DevFd::on_close(PosixSyscall* self, vm* v) {
-    // pty master fd（master_token_ 非空）且是最后一个引用（use_count()==1，即调用方
-    // 的 shared_ptr<Fd> h 持有的就是这最后一份，on_close 返回后调用方把 h 从 fd 表
-    // erase，析构后 master_token_ 归零）时，摘除 /dev/pts 注册表条目，并向 ctty 前台组
-    // 投 SIGHUP（对齐 Linux pty_close -> tty_vhangup + devpts 删节点）。slave fd
-    // （master_token_ 为空）和 /dev/tty 合成端、PTY 初始 stdio 都不做这两件事。
+    // pty master fd（master_token_ 非空）且是最后一个引用时，向 ctty 前台组投 SIGHUP
+    // （对齐 Linux pty_close -> tty_vhangup）。/dev/pts 注册表摘除由 ~PtySide 负责。
     if(master_token_ && master_token_.use_count() == 1) {
-        if(tty_ && tty_->ptn >= 0) {
-            std::lock_guard<std::mutex> lk(ptmx_registry_mutex);
-            ptmx_registry.erase(tty_->ptn);
-        }
         self->deliver_to_ctty_fg(v, tty_.get(), SIGHUP);
     }
 }
@@ -402,6 +425,13 @@ std::shared_ptr<Fd> DevFd::open(const std::string& guest_abs, int flags, mode_t 
     // Linux 无 ctty 进程开 /dev/tty 的行为一致）。/dev/console 同此逻辑（musl syslog、
     // busybox init 用；bpfvm 无独立系统控制台，复用 ctty）。
     if(guest_abs == "/dev/tty" || guest_abs == "/dev/console") {
+        // O_PATH 仅打开设备节点本身，不触发设备驱动（无 ctty 时同样成功）；仍封装为 DevFd
+        // 避免后续经 /proc/self/fd/N 重开绕过虚拟化控制终端隔离。
+        if(flags & BPF_O_PATH) {
+            int fd = ::open(guest_abs.c_str(), guest_open_flags((unsigned)flags), 0);
+            if(fd < 0) return nullptr;
+            return std::make_shared<DevFd>(fd, guest_abs, nullptr);
+        }
         const auto& session = self->session;
         if(!session || !session->ctty) {
             errno = ENXIO;
@@ -426,6 +456,13 @@ std::shared_ptr<Fd> DevFd::open(const std::string& guest_abs, int flags, mode_t 
         return std::make_shared<DevFd>(host_fd, guest_abs, ctty);
     }
     if(guest_abs == "/dev/ptmx") {
+        // O_PATH 仅打开设备节点本身，不分配真实宿主 pty 对；封装为 DevFd 防止经 /proc/self/fd/N
+        // 重开绕过 ptmx_registry。
+        if(flags & BPF_O_PATH) {
+            int fd = ::open(guest_abs.c_str(), guest_open_flags((unsigned)flags), 0);
+            if(fd < 0) return nullptr;
+            return std::make_shared<DevFd>(fd, guest_abs, nullptr);
+        }
         int master = posix_openpt(O_RDWR | O_NOCTTY);
         if(master < 0) return nullptr;   // errno 已由 posix_openpt 设
         if(grantpt(master) < 0 || unlockpt(master) < 0) {
@@ -437,7 +474,7 @@ std::shared_ptr<Fd> DevFd::open(const std::string& guest_abs, int flags, mode_t 
         }
         auto tty = std::make_shared<GuestTty>();
         dev_ptmx_register(ptn, tty);
-        return std::make_shared<DevFd>(master, guest_abs, tty, std::make_shared<PtySide>());
+        return std::make_shared<DevFd>(master, guest_abs, tty, std::make_shared<PtySide>(ptn));
     }
     // rfind(...,0) == 0 即 starts_with：前缀匹配 "/dev/pts/"（9 字符）。
     if(guest_abs.rfind("/dev/pts/", 0) == 0) {
@@ -455,7 +492,7 @@ std::shared_ptr<Fd> DevFd::open(const std::string& guest_abs, int flags, mode_t 
         // guest -> 宿主位重排（见 guest_abi.h），另剥 O_CREAT
         int slave = ::open(slave_name, guest_open_flags((unsigned)flags & ~BPF_O_CREAT), mode);
         if(slave < 0) return nullptr;   // errno 已由 open 设
-        return std::make_shared<DevFd>(slave, guest_abs, tty);
+        return std::make_shared<DevFd>(slave, guest_abs, (flags & BPF_O_PATH) ? nullptr : tty);
     }
     // 标准设备（节点表 HostChr，前面 pty/tty 分支未拦截的）：委托 HostFd::open 开宿主
     // 真设备（不经 chroot 前缀--这些是 bpfvm 进程自身的设备，chroot/非 chroot 行为一致）。
@@ -474,10 +511,6 @@ std::shared_ptr<Fd> DevFd::open(const std::string& guest_abs, int flags, mode_t 
 // Path 多态层次：ResolvePath 工厂 + HostPath/DevPath。
 // ProcPath 实现在 procfs.cpp。
 // =====================================================================
-
-// 路径前缀判定（供 ResolvePath 及 HostPath::link/rename 共用）。
-inline bool is_proc(const std::string& p) { return p == "/proc" || p.rfind("/proc/", 0) == 0; }
-inline bool is_dev(const std::string& p) { return p == "/dev" || p.rfind("/dev/", 0) == 0; }
 
 // =====================================================================
 // ResolvePath —— 按 guest 前缀分类构造子类。
@@ -498,84 +531,231 @@ std::shared_ptr<Path> ResolvePath(PosixSyscall* self, std::string guest) {
 }
 
 // =====================================================================
+// chroot（rootfd 锚定）路径原语 —— 供 HostPath 各方法使用。
+// symlink 钳制语义见 root_fs.h 的 open_in_root。
+// =====================================================================
+
+// 把 guest 绝对路径（已 lexically_normal）拆成 (父目录 fd, 末段名)。
+// 父目录经 rootfd 锚定打开（O_PATH|O_DIRECTORY|O_CLOEXEC）；末段名原样（含尾斜杠，
+// "必须是目录" 等语义交内核判），供 unlinkat/mkdirat/symlinkat/linkat/renameat2 使用。
+// 返回 0 成功；<0 负 errno。特判：
+//   空路径     -ENOENT（对齐内核 open("")/unlink("") 的 ENOENT）
+//   "/"        -EBUSY（rmdir("/")、rename 到 "/"；unlink/mkdir/symlink/link 的
+//               各自错误码 EISDIR/EEXIST/EEXIST/EEXIST 由调用方覆写）
+static int split_parent(const std::string& guest, std::string& name, ScopedFd& parentfd) {
+    std::string parent;
+    int rc = split_guest_parent(guest, parent, name);
+    if(rc < 0) return rc;
+    parentfd.reset(open_in_root(parent.c_str(), O_PATH | O_DIRECTORY | O_CLOEXEC, 0));
+    if(!parentfd) {
+        return -errno;
+    }
+    return 0;
+}
+
+// =====================================================================
 // HostPath —— host 文件系统路径
 // =====================================================================
 
-Path::Path(PosixSyscall* s, std::string g)
-    : self(s), guest(std::move(g)) {
-    if(s->ps->root.empty()) {
-        host = guest;
-    } else if(!guest.empty()) {
-        host = std::filesystem::path(s->ps->root + guest).lexically_normal().string();
-    }
-    // guest 为空时 host 保持空串:拼前缀会把 "" 规范化成 chroot 根目录(误开
-    // 根目录的 bug);空串原样传给宿主 libc,由内核统一判 ENOENT(open(2)
-    // 对空路径名的行为),全部路径操作无需逐个处理。
-}
-
 std::shared_ptr<Fd> HostPath::open(int flags, mode_t mode) {
-    return HostFd::open(host, flags, mode, guest);
+    int hf = guest_open_flags((unsigned)flags);
+    int fd = is_chroot_anchored() ? open_in_root(guest.c_str(), hf, mode)
+                                  : ::openat(AT_FDCWD, guest.c_str(), hf, mode);
+    if(fd < 0) return nullptr;   // errno 已由 openat/openat2 设
+    std::string rec;
+    if((hf & O_PATH) || !is_host_tmpfile((unsigned)hf)) {
+        rec = guest;
+        while(rec.size() > 1 && rec.back() == '/') rec.pop_back();
+    }
+    return std::make_shared<HostFd>(fd, std::move(rec));
 }
 
 ssize_t HostPath::readlink(char* buf, size_t bufsiz) {
-    ssize_t rc = ::readlink(host.c_str(), buf, bufsiz);
+    if(is_chroot_anchored()) {
+        // O_PATH|O_NOFOLLOW 锚定到末段本身，AT_EMPTY_PATH 读 target：中间段 symlink
+        // 不经内核解析（readlinkat 的 dirfd 只是起点，交整条路径仍会被 follow）。
+        // target 字符串原样返回（与 chroot(2) 一致：绝对 target 是 guest 命名空间
+        // 视角的字符串，guest 再 open 它时才会被 RESOLVE_IN_ROOT 重定回 guest 根）。
+        ScopedFd fd(open_in_root(guest.c_str(), O_PATH | O_NOFOLLOW | O_CLOEXEC, 0));
+        if(!fd) return -errno;
+        ssize_t rc = ::readlinkat(fd.get(), "", buf, bufsiz);
+        if(rc < 0) {
+            int err = errno;
+            if(err == ENOENT) {
+                // 空路径名对非符号链接返回 ENOENT（内核 empty->ENOENT、非链接->EINVAL），
+                // 对齐 readlink(2)：查 fd 类型，非 S_IFLNK 报 EINVAL
+                struct statx stx;
+                if(statx_fd(fd.get(), &stx, STATX_TYPE) == 0 && !S_ISLNK(stx.stx_mode)) {
+                    err = EINVAL;
+                }
+            }
+            return -err;
+        }
+        return rc;
+    }
+    ssize_t rc = ::readlink(guest.c_str(), buf, bufsiz);
     return rc < 0 ? -errno : rc;
 }
 
 int HostPath::statx(struct statx* stx, unsigned int mask, int flags) {
-    return statx_raw(AT_FDCWD, host.c_str(), flags, mask, stx);
+    if(is_chroot_anchored()) {
+        constexpr int VALID = AT_SYMLINK_NOFOLLOW | AT_NO_AUTOMOUNT | AT_EMPTY_PATH | AT_STATX_SYNC_TYPE;
+        if((flags & ~VALID) != 0 || (flags & AT_STATX_SYNC_TYPE) == AT_STATX_SYNC_TYPE) {
+            return -EINVAL;
+        }
+        int oflags = O_PATH | O_CLOEXEC | ((flags & AT_SYMLINK_NOFOLLOW) ? O_NOFOLLOW : 0);
+        ScopedFd fd(open_in_root(guest.c_str(), oflags, 0));
+        if(!fd) return -errno;
+        return statx_raw(fd.get(), "", AT_EMPTY_PATH | (flags & AT_STATX_SYNC_TYPE), mask, stx);
+    }
+    return statx_raw(AT_FDCWD, guest.c_str(), flags, mask, stx);
 }
 
 int HostPath::access(int mode, int flags) {
-    return ::faccessat(AT_FDCWD, host.c_str(), mode, flags) == -1 ? -errno : 0;
+    if(is_chroot_anchored()) {
+        // O_PATH 锚定后 AT_EMPTY_PATH 判权（faccessat2 语义）；
+        // AT_SYMLINK_NOFOLLOW 用 O_NOFOLLOW 打开 symlink 本身实现。
+        int oflags = O_PATH | O_CLOEXEC | ((flags & AT_SYMLINK_NOFOLLOW) ? O_NOFOLLOW : 0);
+        ScopedFd fd(open_in_root(guest.c_str(), oflags, 0));
+        if(!fd) return -errno;
+        return sys_faccessat2(fd.get(), "", mode, flags | AT_EMPTY_PATH) == -1 ? -errno : 0;
+    }
+    int rc = flags ? sys_faccessat2(AT_FDCWD, guest.c_str(), mode, flags)
+                   : ::faccessat(AT_FDCWD, guest.c_str(), mode, 0);
+    return rc == -1 ? -errno : 0;
 }
 
 int HostPath::unlink(int flags) {
-    return ::unlinkat(AT_FDCWD, host.c_str(), flags) == -1 ? -errno : 0;
+    if(is_chroot_anchored()) {
+        std::string name;
+        ScopedFd pfd;
+        int rc = split_parent(guest, name, pfd);
+        if(rc < 0) {
+            // guest=="/"：unlink EISDIR / rmdir(AT_REMOVEDIR) EBUSY（内核实测值）
+            if(rc == -EBUSY) return (flags & AT_REMOVEDIR) ? -EBUSY : -EISDIR;
+            return rc;
+        }
+        return ::unlinkat(pfd.get(), name.c_str(), flags) == -1 ? -errno : 0;
+    }
+    return ::unlinkat(AT_FDCWD, guest.c_str(), flags) == -1 ? -errno : 0;
 }
 
 int HostPath::mkdir(mode_t mode) {
-    return ::mkdir(host.c_str(), mode) == -1 ? -errno : 0;
+    if(is_chroot_anchored()) {
+        std::string name;
+        ScopedFd pfd;
+        int rc = split_parent(guest, name, pfd);
+        if(rc < 0) return (rc == -EBUSY) ? -EEXIST : rc;
+        return ::mkdirat(pfd.get(), name.c_str(), mode) == -1 ? -errno : 0;
+    }
+    return ::mkdir(guest.c_str(), mode) == -1 ? -errno : 0;
 }
 
 int HostPath::symlink(const std::string& target) {
+    if(is_chroot_anchored()) {
+        std::string name;
+        ScopedFd pfd;
+        int rc = split_parent(guest, name, pfd);
+        if(rc < 0) return (rc == -EBUSY) ? -EEXIST : rc;
+        // target 原样落盘：绝对 target 在 guest 解析时才被重定回 guest 根（chroot(2) 语义）
+        return ::symlinkat(target.c_str(), pfd.get(), name.c_str()) == -1 ? -errno : 0;
+    }
     // 本 path=linkpath，target 原样。
-    return ::symlinkat(target.c_str(), AT_FDCWD, host.c_str()) == -1 ? -errno : 0;
+    return ::symlinkat(target.c_str(), AT_FDCWD, guest.c_str()) == -1 ? -errno : 0;
 }
 
-int HostPath::chmod(mode_t mode, int flags) {
-    // fchmodat 只认 AT_SYMLINK_NOFOLLOW（fchmodat2）；musl chmod() 经 __syscall3 调本 syscall
-    // 只传 3 参，r(4) flags 是未初始化值，故屏蔽未知位避免误报 EINVAL。
-    flags &= AT_SYMLINK_NOFOLLOW;
-    return ::fchmodat(AT_FDCWD, host.c_str(), mode, flags) == -1 ? -errno : 0;
+int HostPath::chmod(mode_t mode) {
+    if(is_chroot_anchored()) {
+        ScopedFd fd(open_in_root(guest.c_str(), O_PATH | O_CLOEXEC, 0));
+        if(!fd) return -errno;
+        // O_PATH fd 不能 fchmod；经 /proc/self/fd/N magic link 改权——内核把
+        // magic link 解析到 fd 锚定的 inode，无路径竞态。
+        return ::fchmodat(AT_FDCWD, proc_fd_path(fd.get()).c_str(), mode, 0) == -1 ? -errno : 0;
+    }
+    return ::fchmodat(AT_FDCWD, guest.c_str(), mode, 0) == -1 ? -errno : 0;
 }
 
 int HostPath::truncate(off_t len) {
-    return ::truncate(host.c_str(), len) == -1 ? -errno : 0;
+    if(is_chroot_anchored()) {
+        if(len < 0) return -EINVAL;
+        // 先 O_PATH 锚定并用 statx 确认是普通文件（目录 EISDIR、FIFO/socket 等非普通文件
+        // EINVAL），避免直接 O_WRONLY 打开 FIFO 触发 ENXIO 或向读端发假 EOF；确认后再经
+        // /proc/self/fd/N 以 O_WRONLY 重开同一 inode 执行 ftruncate（保留写权限校验）。
+        ScopedFd pfd(open_in_root(guest.c_str(), O_PATH | O_CLOEXEC, 0));
+        if(!pfd) return -errno;
+        struct statx stx;
+        int sret = statx_fd(pfd.get(), &stx, STATX_TYPE);
+        if(sret < 0) return sret;
+        if(S_ISDIR(stx.stx_mode)) return -EISDIR;
+        if(!S_ISREG(stx.stx_mode)) return -EINVAL;
+        ScopedFd wfd(::open(proc_fd_path(pfd.get()).c_str(), O_WRONLY | O_CLOEXEC));
+        if(!wfd) return -errno;
+        return ::ftruncate(wfd.get(), len) == -1 ? -errno : 0;
+    }
+    return ::truncate(guest.c_str(), len) == -1 ? -errno : 0;
 }
 
 int HostPath::utimens(const struct timespec times[2], int flags) {
-    return ::utimensat(AT_FDCWD, host.c_str(), times, flags) == -1 ? -errno : 0;
+    if(is_chroot_anchored()) {
+        // 空路径名必须带 AT_EMPTY_PATH（内核 do_utimes 只认 fd 形式 + 该 flag）
+        int oflags = O_PATH | O_CLOEXEC | ((flags & AT_SYMLINK_NOFOLLOW) ? O_NOFOLLOW : 0);
+        ScopedFd fd(open_in_root(guest.c_str(), oflags, 0));
+        if(!fd) return -errno;
+        return ::utimensat(fd.get(), "", times, AT_EMPTY_PATH) == -1 ? -errno : 0;
+    }
+    return ::utimensat(AT_FDCWD, guest.c_str(), times, flags) == -1 ? -errno : 0;
+}
+
+int host_link_from_fd(int src_host_fd, const Path& dst) {
+    if(is_proc(dst.guest) || is_dev(dst.guest)) return -EXDEV;
+    std::string proc_src = proc_fd_path(src_host_fd);
+    if(is_chroot_anchored()) {
+        std::string n2;
+        ScopedFd pfd2;
+        int rc = split_parent(dst.guest, n2, pfd2);
+        if(rc < 0) return (rc == -EBUSY) ? -EEXIST : rc;
+        return ::linkat(AT_FDCWD, proc_src.c_str(), pfd2.get(), n2.c_str(), AT_SYMLINK_FOLLOW) == -1 ? -errno : 0;
+    }
+    return ::linkat(AT_FDCWD, proc_src.c_str(), AT_FDCWD, dst.guest.c_str(), AT_SYMLINK_FOLLOW) == -1 ? -errno : 0;
 }
 
 // link/rename：任一为 /proc|/dev 即 EXDEV（与 Linux 跨挂载点一致：host fs 与虚拟层互为
-// 独立文件系统。同时拦住 chroot 下 rootfs 的 proc/、dev/ 挂载点占位目录被真实写入--
-// 那会让 guest 把文件改名进虚拟层看不见的阴影目录）；其余走 host 透传。
+// 独立文件系统）；其余走 host 透传。
 int HostPath::link(const Path& other, int flags) {
     if(is_proc(guest) || is_proc(other.guest) || is_dev(guest) || is_dev(other.guest)) return -EXDEV;
-    int rc = ::linkat(AT_FDCWD, host.c_str(), AT_FDCWD, other.host.c_str(), flags);
+    if(is_chroot_anchored()) {
+        if(flags & ~(AT_SYMLINK_FOLLOW | AT_EMPTY_PATH)) return -EINVAL;
+        if((flags & AT_SYMLINK_FOLLOW) || (!guest.empty() && guest.back() == '/')) {
+            // AT_SYMLINK_FOLLOW 与源路径尾斜杠都会令内核跟随末段符号链接，须先在
+            // RESOLVE_IN_ROOT 下解析源路径，再经 /proc/self/fd/N 建硬链接，防止逃出 root。
+            ScopedFd sfd(open_in_root(guest.c_str(), O_PATH | O_CLOEXEC, 0));
+            if(!sfd) return -errno;
+            return host_link_from_fd(sfd.get(), other);
+        }
+        std::string n1, n2;
+        ScopedFd pfd1, pfd2;
+        int rc = split_parent(guest, n1, pfd1);
+        if(rc < 0) return rc;                              // guest=="/" 已由上方尾斜杠分支处理
+        rc = split_parent(other.guest, n2, pfd2);
+        if(rc < 0) return (rc == -EBUSY) ? -EEXIST : rc;   // 目标为 "/"：EEXIST
+        return ::linkat(pfd1.get(), n1.c_str(), pfd2.get(), n2.c_str(), 0) == -1 ? -errno : 0;
+    }
+    int rc = ::linkat(AT_FDCWD, guest.c_str(), AT_FDCWD, other.guest.c_str(), flags);
     return rc == -1 ? -errno : 0;
 }
 
 int HostPath::rename(const Path& other, unsigned int flags) {
     if(is_proc(guest) || is_proc(other.guest) || is_dev(guest) || is_dev(other.guest)) return -EXDEV;
-#if defined(__ANDROID__)
-    int rc = (int)::syscall(SYS_renameat2, AT_FDCWD, host.c_str(),
-                            AT_FDCWD, other.host.c_str(), flags);
-#else
-    int rc = ::renameat2(AT_FDCWD, host.c_str(), AT_FDCWD, other.host.c_str(), flags);
-#endif
-    return rc == -1 ? -errno : 0;
+    if(is_chroot_anchored()) {
+        std::string n1, n2;
+        ScopedFd pfd1, pfd2;
+        int rc = split_parent(guest, n1, pfd1);
+        if(rc < 0) return rc;   // 源/目标为 "/"：EBUSY（内核实测值）
+        rc = split_parent(other.guest, n2, pfd2);
+        if(rc < 0) return rc;
+        return renameat2_raw(pfd1.get(), n1.c_str(), pfd2.get(), n2.c_str(), flags);
+    }
+    return renameat2_raw(AT_FDCWD, guest.c_str(), AT_FDCWD, other.guest.c_str(), flags);
 }
 
 // =====================================================================
@@ -590,6 +770,20 @@ std::shared_ptr<Fd> DevPath::open(int flags, mode_t mode) {
         return ResolvePath(self, escape)->open(flags, mode);
     }
     if(info && info->kind == DevInfo::Dir) {
+        if(!(flags & BPF_O_PATH)) {
+            if(is_bpf_tmpfile((unsigned)flags)) {
+                errno = EOPNOTSUPP;
+                return nullptr;
+            }
+            if(flags & BPF_O_CREAT) {
+                errno = (flags & BPF_O_EXCL) ? EEXIST : EISDIR;
+                return nullptr;
+            }
+            if(flags & (BPF_O_WRONLY | BPF_O_RDWR)) {
+                errno = EISDIR;
+                return nullptr;
+            }
+        }
         return std::make_shared<VirtualDir>(guest, dev_dir_entries(guest));
     }
     if(info && info->kind == DevInfo::Symlink) {
@@ -668,8 +862,22 @@ int DevPath::access(int mode, int flags) {
     if(!info) return -ENOENT;
     if(info->kind == DevInfo::HostChr) {
         // host 真实设备：绝对路径测访问性（不拼 chroot）。
-        return ::faccessat(AT_FDCWD, guest.c_str(), mode, flags) == -1 ? -errno : 0;
+        int rc = flags ? sys_faccessat2(AT_FDCWD, guest.c_str(), mode, flags)
+                       : ::faccessat(AT_FDCWD, guest.c_str(), mode, 0);
+        return rc == -1 ? -errno : 0;
     }
     // Dir/Symlink：合成节点，存在即允许（F_OK/R_OK/W_OK 不真验权限）。
     return 0;
+}
+
+Path::NodeKind DevPath::inspect_virtual(std::string* target_out) const {
+    std::string escape;
+    auto info = dev_lookup(guest, escape);
+    if(!info) return NodeKind::Missing;
+    if(info->kind == DevInfo::Dir) return NodeKind::Dir;
+    if(info->kind == DevInfo::Symlink) {
+        if(target_out) *target_out = info->link;
+        return NodeKind::Symlink;
+    }
+    return NodeKind::Other;
 }

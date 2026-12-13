@@ -35,9 +35,14 @@ struct GuestTty {
 };
 
 // pty master 端的共享 token。DevFd(pty master) 持有它的 shared_ptr，use_count 即 master fd
-// 引用数（对应内核 master tty_struct::count）。归零（DevFd::on_close 里 use_count()==1 判断，
-// erase 析构后归零）触发 SIGHUP。slave fd 不持有 PtySide——slave 关闭不发 SIGHUP，故无需计数。
-struct PtySide {};
+// 引用数（对应内核 master tty_struct::count）。归零析构时由 ~PtySide 原子清理 /dev/pts 注册表
+//（严格一次、无并发竞态）；on_close 在末次 close 时向 ctty 前台组投 SIGHUP。
+// slave fd 不持有 PtySide——slave 关闭不发 SIGHUP，故无需计数。
+struct PtySide {
+    int ptn = -1;
+    explicit PtySide(int p = -1) : ptn(p) {}
+    ~PtySide();
+};
 
 // =====================================================================
 // Fd —— 多态 fd 基类。
@@ -69,7 +74,6 @@ struct Fd {
     virtual ssize_t getdents64(void* buf, size_t count) { (void)buf; (void)count; return -ENOTDIR; }
     virtual int fstatx(struct statx* stx, unsigned int mask, int flags) { (void)stx; (void)mask; (void)flags; return -EBADF; }
     virtual int ftruncate(off_t len) { (void)len; return -EINVAL; }
-    virtual int fchmod(mode_t mode) { (void)mode; return -EROFS; }
     virtual int futimens(const struct timespec times[2], int flags) { (void)times; (void)flags; return -EROFS; }
 
     // dup/fork 复制：HostFd ::dup 得独立 host fd；ProcFile/VirtualDir 复制得独立副本。
@@ -79,6 +83,16 @@ struct Fd {
     // socket/epoll/mmap/*at 系等纯 host fd 透传场景用此。虚拟 fd 返回 -1 -> host syscall
     // 自然失败（EBADF）。
     virtual int host_fd() const { return -1; }
+
+    // 是否为普通 HostFd（排除 DevFd/SignalFd/虚拟 fd）。供 /proc/self/fd 重开与 AF_UNIX 解析共用。
+    virtual bool is_plain_host_fd() const { return false; }
+
+    // 是否为 chroot 下来自 --root 外的宿主文件 fd（禁止改权/改时/剥离 O_APPEND/提权重开）。
+    virtual bool is_external_host_fd() const { return false; }
+
+    // 是否为可安全穿透宿主的常规 HostFd（非 DevFd/SignalFd/虚拟 fd、非 /dev 路径、且在 --root 内）。
+    // ProcPath::chmod/link 与 HostFd::futimens(AT_EMPTY_PATH) 共用。
+    virtual bool is_mutable_host_fd() const { return false; }
 
     // 销毁前副作用（所有 fd 关闭路径在 erase 前统一调）。默认 no-op。
     // DevFd override：pty master 末次关闭时向 ctty 前台组投 SIGHUP
@@ -92,8 +106,11 @@ struct Fd {
 // 各 I/O 虚方法直接调 host libc 同名函数。不含任何 tty/pty 语义（设备 fd 见 DevFd）。
 struct HostFd: Fd {
     int fd_;                                             // host fd（>=0；release_fd 后 -1）
-    explicit HostFd(int fd, std::string path_ = {})
-        : fd_(fd) { path = std::move(path_); }
+    // true = chroot 下来自 --root 外的宿主文件 fd（继承 stdio / SCM_RIGHTS / ExeLinkGen），
+    // 禁止改权/改时/提权重开；匿名内核对象（pipe/socket 等）通过 SCM_RIGHTS 传入时不标此位。
+    bool external_ = false;
+    explicit HostFd(int fd, std::string path_ = {}, bool external = false)
+        : fd_(fd), external_(external) { path = std::move(path_); }
     ~HostFd() override { if(fd_ >= 0) close(fd_); }
 
     // 偷走 host fd：返回 fd_ 并置 -1，析构不再关闭。所有权转移给调用方（execve 加载用）。
@@ -109,13 +126,15 @@ struct HostFd: Fd {
     ssize_t getdents64(void* buf, size_t count) override;
     int fstatx(struct statx* stx, unsigned int mask, int flags) override;
     int ftruncate(off_t len) override;
-    int fchmod(mode_t mode) override;
     int futimens(const struct timespec times[2], int flags) override;
 
     std::shared_ptr<Fd> clone() const override;
     int host_fd() const override { return fd_; }
-    // host 透传工厂：openat(AT_FDCWD, host_path)。host_path 已含 chroot 前缀；guest_abs 存进
-    // Fd::path（供 fchdir/readlinkat 用）。失败返 nullptr，errno 已设（host syscall 失败自带）。
+    bool is_plain_host_fd() const override { return true; }
+    bool is_external_host_fd() const override { return external_; }
+    bool is_mutable_host_fd() const override;
+    // host 透传工厂：openat(AT_FDCWD, host_path)（非 chroot 或 /dev 标准设备用）；guest_abs
+    // 存进 Fd::path（供 fchdir/readlinkat 用）。失败返 nullptr，errno 已设。
     static std::shared_ptr<HostFd> open(const std::string& host_path, int flags, mode_t mode,
                                         std::string guest_abs);
 };
@@ -137,6 +156,7 @@ struct DevFd: HostFd {
           std::shared_ptr<PtySide> m = {})
         : HostFd(fd, std::move(path_)), tty_(std::move(t)), master_token_(std::move(m)) {}
     std::shared_ptr<Fd> clone() const override;        // 返回 DevFd，保留 tty_/master_token_
+    bool is_plain_host_fd() const override { return false; }
     void on_close(PosixSyscall* self, vm* v) override;
     // 身份访问器：返回 tty_ 的 shared_ptr（供 do_ioctl/tty_bg_check/DevFd::open 找 ctty fd
     // 比对；TIOCSCTTY 的 session->ctty 绑定也用此 shared_ptr 直接赋值）。
@@ -153,8 +173,8 @@ struct DevFd: HostFd {
 };
 
 // SignalFd —— signalfd 读端（pipe 模拟）。继承 HostFd：read/readv/poll/dup/fcntl 复用
-// host fd 现成逻辑（pipe 本就是 host fd）；其余操作（write/pwrite/writev/lseek/ftruncate/
-// fchmod/...）按 Linux signalfd 语义拦截返回错误，防止 guest 把数据写进内部 pipe 污染
+// host fd 现成逻辑（pipe 本就是 host fd）；其余操作（write/pwrite/writev/lseek/ftruncate/...）
+// 按 Linux signalfd 语义拦截返回错误，防止 guest 把数据写进内部 pipe 污染
 // 信号流。额外承载内部 pipe 写端 + 监听 mask。
 //   read_fd（= HostFd::fd_）—— 返给 guest 的读端，read/readv/poll 直通。
 //   write_fd                —— VM 内部持有的写端（O_NONBLOCK，pipe 满则丢，与 Linux 一致）。
@@ -175,6 +195,7 @@ struct SignalFd: HostFd {
     // 读端 fd_ 由 HostFd 析构关闭；写端在此关闭。
 
     std::shared_ptr<Fd> clone() const override;   // fork：独立新 pipe
+    bool is_plain_host_fd() const override { return false; }
 
     // —— 拦截对 signalfd 无意义的操作（对齐 Linux 行为，防止污染内部 pipe）——
     // 实测 Linux：write/writev/ftruncate -> EINVAL；pwrite/pread -> ESPIPE；
@@ -217,14 +238,12 @@ struct VirtualDir: Fd {
 //   其它   -> HostPath（open 经 HostFd::open；readlink/statx/修改类调 host libc）
 // Path 不开 fd、不快照——这些是真正 open 时才做的事。持有：
 //   self  —— PosixSyscall*（ProcPath/DevPath 的 open 等要读进程状态，构造时存进成员）
-//   guest —— guest 视角绝对路径（/proc、/dev 匹配 + 存进 Fd::path 用）
-//   host  —— host 视角路径（含 chroot 前缀，ResolvePath 内算好；proc/dev 子类多数不用）
+//   guest —— guest 视角绝对路径（/proc、/dev、chroot 锚定解析 + 存进 Fd::path 用；非 chroot 即宿主路径）
 // =====================================================================
 struct Path {
     PosixSyscall* self;   // 调用方 syscall handler（ProcPath/DevPath 用）
     std::string guest;    // guest 视角绝对路径
-    std::string host;     // host 视角路径（含 chroot 前缀）
-    Path(PosixSyscall* s, std::string g);
+    Path(PosixSyscall* s, std::string g) : self(s), guest(std::move(g)) {}
     virtual ~Path() = default;
 
     // open：返回已打开的 Fd（ProcFile/VirtualDir/DevFd/HostFd），失败返 nullptr 且 errno 已设。
@@ -242,9 +261,16 @@ struct Path {
     virtual int unlink(int /*flags*/) { return -EROFS; }
     virtual int mkdir(mode_t /*mode*/) { return -EROFS; }
     virtual int symlink(const std::string& /*target*/) { return -EROFS; }
-    virtual int chmod(mode_t /*mode*/, int /*flags*/) { return -EROFS; }
+    virtual int chmod(mode_t /*mode*/) { return -EROFS; }
     virtual int truncate(off_t /*len*/) { return -EROFS; }
     virtual int utimens(const struct timespec /*times*/[2], int /*flags*/) { return -EROFS; }
+
+    // 虚拟路径节点形态（openat2 的 RESOLVE_* 解析用，单次 lookup 同时拿类型与链接目标）。
+    enum class NodeKind { Missing, Dir, Other, Symlink, MagicLink };
+    virtual NodeKind inspect_virtual(std::string* target_out = nullptr) const {
+        (void)target_out;
+        return NodeKind::Missing;
+    }
 
     // 双路径：本 path=old/src，other=new/dst。默认 -EXDEV（ProcPath 继承：/proc 与 host fs、
     // /dev 互为独立文件系统，跨界 rename/link 同 Linux 跨挂载点判 EXDEV）；HostPath override。
@@ -261,9 +287,33 @@ std::shared_ptr<Path> ResolvePath(PosixSyscall* self, std::string guest);
 int statx_fd(int fd, struct statx* stx, unsigned int mask);
 
 // 把 host pty（pts 编号 ptn + 其 GuestTty）登记进 /dev/pts 注册表（可列举、可 open），
-// 并记 ptn 进 GuestTty（最后一个 master fd 关闭时按它 erase，见 DevFd::on_close）。
+// 并记 ptn 进 GuestTty（最后一个 master fd 销毁时由 PtySide::~PtySide() 摘除）。
 // guest open("/dev/ptmx") 与 PTY 模式初始控制终端的登记都走这里。
 void dev_ptmx_register(int ptn, std::shared_ptr<GuestTty> tty);
+
+// 虚拟文件系统前缀判定。
+inline bool is_proc(const std::string& p) { return p == "/proc" || p.rfind("/proc/", 0) == 0; }
+inline bool is_dev(const std::string& p)  { return p == "/dev"  || p.rfind("/dev/", 0) == 0; }
+
+// 把 guest 绝对路径拆成 (父目录路径, 末段名)：剥去重复尾斜杠定位末段，末段保留原始尾斜杠
+// 供内核判定目录语义。返回 0 成功；-ENOENT（空或无 '/'）；-EBUSY（"/" 或全斜杠）。
+inline int split_guest_parent(const std::string& guest, std::string& parent, std::string& tail) {
+    if(guest.empty()) return -ENOENT;
+    size_t end = guest.size();
+    while(end > 1 && guest[end - 1] == '/') end--;
+    if(end == 1 && guest[0] == '/') return -EBUSY;
+    size_t slash = guest.rfind('/', end - 1);
+    if(slash == std::string::npos) return -ENOENT;
+    parent = (slash == 0) ? "/" : guest.substr(0, slash);
+    tail = guest.substr(slash + 1);
+    return 0;
+}
+
+// 判断 read_fd_path 返回的路径是否代表已删除目标（结合 " (deleted)" 后缀与 nlink == 0）。
+bool fd_is_unlinked_path(int fd, const std::string& raw_path);
+
+// 把已锚定的 host fd 经 /proc/self/fd/N 硬链接到 dst（HostPath::link 与 ProcPath::link 共用）。
+int host_link_from_fd(int src_host_fd, const Path& dst);
 
 // HostPath —— host 文件系统路径。open 经 HostFd::open；readlink/statx/access/修改类调 host libc。
 struct HostPath: Path {
@@ -275,7 +325,7 @@ struct HostPath: Path {
     int unlink(int flags) override;                                          // ::unlinkat(host)
     int mkdir(mode_t mode) override;                                         // ::mkdir(host)
     int symlink(const std::string& target) override;                         // ::symlinkat(target->host)
-    int chmod(mode_t mode, int flags) override;                              // ::fchmodat(host)
+    int chmod(mode_t mode) override;                                         // ::fchmodat(host)
     int truncate(off_t len) override;                                        // ::truncate(host)
     int utimens(const struct timespec times[2], int flags) override;         // ::utimensat(host)
     int link(const Path& other, int flags) override;                         // ::linkat
@@ -296,19 +346,23 @@ struct DevPath: HostPath {
     int unlink(int /*flags*/) override { return -EROFS; }
     int mkdir(mode_t /*mode*/) override { return -EROFS; }
     int symlink(const std::string& /*target*/) override { return -EROFS; }
-    int chmod(mode_t /*mode*/, int /*flags*/) override { return -EROFS; }
+    int chmod(mode_t /*mode*/) override { return -EROFS; }
     int truncate(off_t /*len*/) override { return -EROFS; }
     int utimens(const struct timespec /*times*/[2], int /*flags*/) override { return -EROFS; }
+    NodeKind inspect_virtual(std::string* target_out = nullptr) const override;
 };
 
-// ProcPath -- /proc 路径。open/readlink/statx/access 查虚拟节点；修改类继承基类
-// （link/rename -> EXDEV，其余 EROFS）。
+// ProcPath -- /proc 路径。open/readlink/statx/access 查虚拟节点；chmod/link 仅对
+// fd 魔法链接等可跟随目标放行；其余修改类继承基类（link/rename -> EXDEV，EROFS）。
 struct ProcPath: Path {
     using Path::Path;
     std::shared_ptr<Fd> open(int flags, mode_t mode) override;               // lookup->ProcFile/VirtualDir/穿透
     ssize_t readlink(char* buf, size_t bufsiz) override;                     // lookup（跟随符号链接）
     int statx(struct statx* stx, unsigned int mask, int flags) override;     // lookup + 按 mode 填字段
     int access(int mode, int flags) override;                                // lookup 存在性
+    int chmod(mode_t mode) override;                                         // fd 魔法链接 -> 目标文件
+    int link(const Path& other, int flags) override;                         // AT_SYMLINK_FOLLOW + fd 魔法链接
+    NodeKind inspect_virtual(std::string* target_out = nullptr) const override;
 };
 
 #endif

@@ -40,6 +40,7 @@ static void print_usage(const char* prog) {
         << "  -S, --stack-size <N>        per-frame fallback bytes, used only when the\n"
         << "                              function has no frame slot (default 16384)\n"
         << "  -R, --root <dir>            chroot into <dir>; guest paths resolved under it\n"
+        << "                              (symlinks confined to <dir> via openat2, needs Linux 5.8+)\n"
         << "  -e, --env <KEY=VALUE>       inject env var for guest (repeatable; overrides default)\n"
         << "  -t, --pty                   force PTY mode for stdio\n"
         << "  -T, --no-pty                disable PTY mode (raw stdio passthrough)\n"
@@ -88,6 +89,8 @@ int real_main(int argc, char** argv) {
 
     // --gdb <port>：启用 GDB RSP server。>0 表示启用，0 表示禁用。
     uint16_t gdb_port = 0;
+    bool has_root = false;
+    std::string root_arg;
 
     int opt;
     while ((opt = getopt_long(argc, argv, "+vl:S:R:e:tTg:", long_options, nullptr)) != -1) {
@@ -107,7 +110,8 @@ int real_main(int argc, char** argv) {
             }
             break;
         case 'R':
-            options->root = optarg;
+            root_arg = optarg;
+            has_root = true;
             break;
         case 'e': {
             std::string e(optarg);
@@ -158,20 +162,19 @@ int real_main(int argc, char** argv) {
         return 1;
     }
 
-    if(!options->root.empty()) {
-        set_loader_root(options->root);
+    if(has_root && !set_root_dir(root_arg)) {
+        return 1;
     }
-    // ELF 路径解析：chroot 模式下 argv[optind] 是 guest 视角路径（如 /bin/dash），需拼上
-    // root 前缀得到宿主路径；非 chroot 模式 root 为空，拼接退化为 argv[optind] 本身。
+    // argv[optind] 是 guest 视角路径（如 /bin/dash），经 open_in_root 统一解析。
+    // 宿主规范路径经 /proc/self/fd/N 取（仅记录/诊断用，load_elf 以 fd 读文件）。
+    int elf_fd = open_in_root(argv[optind], O_RDONLY, 0);
+    if(elf_fd < 0) {
+        std::cerr << "Failed to open: " << argv[optind] << ": " << strerror(errno) << std::endl;
+        return 1;
+    }
     std::string elf_path;
-    {
-        char* resolved = realpath((options->root + argv[optind]).c_str(), nullptr);
-        if(resolved == nullptr) {
-            std::cerr << "Failed to resolve path: " << argv[optind] << std::endl;
-            return 1;
-        }
-        elf_path = resolved;
-        free(resolved);
+    if(!read_fd_path(elf_fd, elf_path)) {
+        elf_path = argv[optind];
     }
     // Pty 总是建：PTY 模式开真 pty（fd 0/1/2 接 slave）；非 PTY 模式退化为仅信号路由。
     // 两种模式都起 pump 线程读 signalfd 做 host 信号路由（见下 block）。
@@ -183,11 +186,6 @@ int real_main(int argc, char** argv) {
     auto vm = vm::create();
     // load_elf 从 envp 解析 LD_LIBRARY_PATH 做库搜索；extra_envp 是 map（key->value），
     // load_elf 直接消费，无需展平。
-    int elf_fd = open(elf_path.c_str(), O_RDONLY);
-    if(elf_fd < 0) {
-        std::cerr << "Failed to open: " << guest_view(elf_path) << ": " << strerror(errno) << std::endl;
-        return 1;
-    }
     ElfLoadInfo load_info = vm->load_elf(elf_fd, elf_path.c_str(), extra_envp);
     if(load_info.entry == 0) {
         return 1;
@@ -221,12 +219,11 @@ int real_main(int argc, char** argv) {
         options->argv.emplace_back(argv[i]);
     }
     // HOME / PATH：chroot 模式下 guest 看到的是 root 内的路径（cwd=/）。
-    if(!options->root.empty()) {
+    if(is_chroot_anchored()) {
         options->envp["HOME"] = "/";
-        // argv[optind] 是 guest 视角路径，dirname 得其所在 guest 目录（如 /bin）。
-        // dirname 原地改写入参，须传副本：argv[optind] 之后还要供 set_guest_title 使用。
-        std::string av0 = argv[optind];
-        options->envp["PATH"] = dirname(av0.data());
+        // guest_view(elf_path) 给出规范 guest 绝对路径，确保相对入口（如 bin/dash）也得 /bin。
+        std::string gelf = guest_view(elf_path);
+        options->envp["PATH"] = dirname(gelf.data());
     } else {
         char* cwd = getcwd(nullptr, 0);
         options->envp["HOME"] = cwd;

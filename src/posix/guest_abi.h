@@ -10,6 +10,7 @@
 // F_GETFL 结果经 host_fgetfl_to_guest() 反向置换，可置位 flag 子集（pipe2/F_SETFL）
 // 经 guest_setfl_flags() 置换——其中只有 O_DIRECT 会错位。
 
+#include <cstdint>
 #include <fcntl.h>
 
 // —— guest(asm-generic) open flag 位布局互转（唯一存在错位的家族）——
@@ -28,9 +29,19 @@ static_assert(O_ASYNC    == 00020000, "host O_ASYNC must match asm-generic");
 #ifdef O_NOATIME
 static_assert(O_NOATIME  == 01000000, "host O_NOATIME must match asm-generic");
 #endif
+#ifdef O_SYNC
+static_assert(O_SYNC     == 04010000, "host O_SYNC must match asm-generic");
+#endif
+#ifdef O_PATH
+static_assert(O_PATH     == 010000000, "host O_PATH must match asm-generic");
+#endif
+#ifdef O_TMPFILE
+static_assert((O_TMPFILE & ~O_DIRECTORY) == 020000000, "host O_TMPFILE base bit must match asm-generic");
+#endif
 
 // guest(asm-generic) open(2) flag 值。与宿主宏同名的四位在 aarch64 上错位，
-// 见文件头注释；其余与宿主同值。（BPF_ 前缀命名，全局作用域。）
+// 见文件头注释；其余与宿主同值。O_TMPFILE 复合 O_DIRECTORY，aarch64 宿主上随之
+// 错位，判 guest flags 一律用本表常量。（BPF_ 前缀命名，全局作用域。）
 inline constexpr unsigned BPF_O_RDONLY    = 00000000;
 inline constexpr unsigned BPF_O_WRONLY    = 00000001;
 inline constexpr unsigned BPF_O_RDWR      = 00000002;
@@ -48,6 +59,21 @@ inline constexpr unsigned BPF_O_DIRECTORY = 00200000;
 inline constexpr unsigned BPF_O_NOFOLLOW  = 00400000;
 inline constexpr unsigned BPF_O_NOATIME   = 01000000;
 inline constexpr unsigned BPF_O_CLOEXEC   = 02000000;
+inline constexpr unsigned BPF_O_SYNC      = 04010000;
+inline constexpr unsigned BPF_O_PATH      = 010000000;
+inline constexpr unsigned BPF_O_TMPFILE   = 020200000;
+
+inline constexpr bool is_bpf_tmpfile(uint64_t flags) {
+    return (flags & BPF_O_TMPFILE) == BPF_O_TMPFILE;
+}
+inline constexpr bool is_host_tmpfile(uint64_t flags) {
+#ifdef O_TMPFILE
+    return (flags & O_TMPFILE) == O_TMPFILE;
+#else
+    (void)flags;
+    return false;
+#endif
+}
 
 // guest open(2) flags -> 宿主位布局：错位四位置换（结果独立累加，错位位互换
 // 也正确），O_LARGEFILE 仅剥不映射（64 位宿主本就默认 largefile）。

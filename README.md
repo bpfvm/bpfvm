@@ -105,6 +105,8 @@ CURL_LD="-e LD_LIBRARY_PATH=$PWD/root/lib"
 ./build/bpfvm <path-to-elf-file>
 ```
 
+`--root <dir>` 把 guest 的文件命名空间限制在 `<dir>` 下（用户态 chroot）。隔离在内核路径解析层实施：所有 guest 路径经 rootfd 锚定的 `openat2(RESOLVE_IN_ROOT)` 解析（需要 Linux 5.8+：openat2 为 5.6、faccessat2 的 flags 路径为 5.8；不支持时启动报错退出），rootfs 内符号链接——无论指向绝对路径还是含 `..` 的相对目标——都被钳制在 `<dir>` 内，绝对 target 重定到 guest 根，语义与 `chroot(2)` 一致。AF_UNIX 路径名（bind/connect/sendto 系）同样经 rootfd 锚定解析（实现见 `src/posix/socket.cpp` 的 `resolve_sockaddr`，bind 的创建路径存在纳秒级残余竞态窗口）。嵌套构建（bpfvm-on-bpfvm）经 `BPF_SYS_OPENAT2` 转发宿主内核，`--root` 锚定与宿主构建同语义、可逐层套娃（外层 root 内再开内层 root，内层边界同样由内核钳制）；外层 VM 不支持该调用时启动即报错退出，不降级。
+
 ### 运行单元测试
 
 VM 自身的指令集单元测试：

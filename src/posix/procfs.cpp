@@ -15,6 +15,7 @@
 
 #define _GNU_SOURCE 1   // struct utsname 的 domainname 字段（glibc 下需 GNU 扩展；musl 恒有）
 #include "posix_internal.h"
+#include "root_fs.h"
 
 #include <sys/sysinfo.h>
 #include <sys/utsname.h>
@@ -22,7 +23,6 @@
 #include <unistd.h>
 #include <dirent.h>
 #include <map>
-#include <typeinfo>
 
 // =====================================================================
 // make_comm — basename，截断到 15 字节（Linux TASK_COMM_LEN-1）
@@ -69,7 +69,8 @@ struct FileGen: IGen {
 
 struct LinkGen: IGen {
     std::function<std::string()> func;
-    LinkGen(std::function<std::string()> f) : func(std::move(f)) {}
+    bool magic = false;   // true = magic link（root/cwd/exe/fd/N），供 openat2 RESOLVE_* 区分
+    LinkGen(std::function<std::string()> f, bool m = false) : func(std::move(f)), magic(m) {}
 
     mode_t mode() const override { return S_IFLNK; }
     std::string operator()() { return func(); }
@@ -89,15 +90,13 @@ struct DirGen: IGen {
 static std::string fd_link_target(const std::shared_ptr<Fd>& f) {
     if(!f) return {};
     if(dynamic_cast<const SignalFd*>(f.get())) return "anon_inode:[signalfd]";
-    int hfd = f->host_fd();
-    if(hfd >= 0) {
-        char p[32];
-        snprintf(p, sizeof(p), "/proc/self/fd/%d", hfd);
-        char buf[256];
-        ssize_t n = ::readlink(p, buf, sizeof(buf) - 1);
-        if(n > 0) {
-            return guest_view(std::string(buf, (size_t)n));
+    std::string p;
+    if(read_fd_path(f->host_fd(), p)) {
+        if(!p.empty() && p[0] == '/' && !path_in_root(p)) {
+            // chroot 下隐藏 root 外继承 fd 的宿主真实路径（如重定向的 stdin/stdout）。
+            return f->path.empty() ? std::string("anon_inode:[host]") : f->path;
         }
+        return guest_view(p);
     }
     return f->path;
 }
@@ -108,7 +107,7 @@ static std::string fd_link_target(const std::shared_ptr<Fd>& f) {
 struct FdLinkGen: LinkGen {
     std::shared_ptr<Fd> target;   // 目标进程的 fd 快照
     FdLinkGen(std::shared_ptr<Fd> f)
-        : LinkGen([f] { return fd_link_target(f); }), target(std::move(f)) {}
+        : LinkGen([f] { return fd_link_target(f); }, /*magic=*/true), target(std::move(f)) {}
 };
 
 // ExeLinkGen —— /proc/[pid]/exe 条目：指向目标进程可执行文件的 magic symlink。
@@ -123,7 +122,7 @@ struct ExeLinkGen: LinkGen {
               if(!t || !t->image()) return std::string();
               auto proc = PosixSyscall::sys(t.get());
               return proc ? proc->ps->exe_path : std::string();
-          }),
+          }, /*magic=*/true),
           target(std::move(t)) {}
 };
 
@@ -428,7 +427,7 @@ static std::map<std::string, Gen> gen_pid_fd_entries(uint64_t id) {
 static std::map<std::string, Gen> proc_task_common_entries(pid_t id) {
     return std::map<std::string, Gen>{
         {"mounts",  FileGen([]{ return gen_mounts();})},
-        {"root",    LinkGen([]{ return "/";})},
+        {"root",    LinkGen([]{ return "/";}, /*magic=*/true)},
         {"statm",   FileGen([]{ return std::string("0 0 0 0 0 0 0\n"); })},
         {"cmdline", FileGen([id]{ return gen_pid_cmdline(id); })},
         {"environ", FileGen([id]{ return gen_pid_environ(id); })},
@@ -438,7 +437,7 @@ static std::map<std::string, Gen> proc_task_common_entries(pid_t id) {
             auto task_vm = PosixSyscall::find_task(id);
             auto proc = PosixSyscall::sys(task_vm.get());
             return proc ? proc->ps->cwd : std::string();
-        })},
+        }, /*magic=*/true)},
         {"exe",     ExeLinkGen(PosixSyscall::find_task(id))},
     };
 }
@@ -510,7 +509,8 @@ static DirGen proc_root(PosixSyscall* self) {
 
 // lookup — 按 guest 绝对路径遍历 /proc 虚拟目录树，返回终点节点（FileGen/DirGen/LinkGen）。
 // 跟踪符号链接，若链接 target 跳出 /proc 时，通过escape返回跳出路径（绝对路径）
-static Gen lookup(PosixSyscall* self, const std::string& guest_abs, std::string& escape) {
+static Gen lookup(PosixSyscall* self, const std::string& guest_abs, std::string& escape,
+                  std::string* canonical_out = nullptr) {
     auto to_segs = [](const std::string& p) {
         std::vector<std::string> v;
         // 调用方保证路径是 /proc 开头。砍掉 "/proc" 前缀（substr(5)：/proc->""，/proc/x->"/x"），
@@ -565,6 +565,7 @@ static Gen lookup(PosixSyscall* self, const std::string& guest_abs, std::string&
         if(current.as<LinkGen>() && i + 1 < segs.size()) continue;
         i++;
     }
+    if(canonical_out) *canonical_out = cur_path;
     return current;   // FileGen / DirGen / LinkGen（末段为符号链接时，未跟随）
 }
 
@@ -582,8 +583,8 @@ static std::string resolve_symlink(const std::string& link_path, const std::stri
 
 // open：/proc 下查不到节点 -> ENOENT（设备封闭）。
 std::shared_ptr<Fd> ProcPath::open(int flags, mode_t mode) {
-    std::string escape;
-    auto node = lookup(self, guest, escape);
+    std::string escape, canonical;
+    auto node = lookup(self, guest, escape, &canonical);
     // 中间段符号链接跳出 /proc（如 /proc/1/root/bin）-> escape 是 target+剩余段的完整 host 路径，
     // 经 ResolvePath 重解析（套 chroot + 按前缀分发）走完剩余部分。
     if(!escape.empty()) {
@@ -602,26 +603,71 @@ std::shared_ptr<Fd> ProcPath::open(int flags, mode_t mode) {
             errno = ELOOP;
             return nullptr;
         }
-        const Fd& tfd = *flink->target;   // 经引用取 typeid，避免 -Wpotentially-evaluated-expression
-        if(typeid(tfd) == typeid(HostFd)) {
-            char p[32];
-            snprintf(p, sizeof(p), "/proc/self/fd/%d", flink->target->host_fd());
-            int nfd = ::openat(AT_FDCWD, p, guest_open_flags((unsigned)flags & ~(BPF_O_NOFOLLOW | BPF_O_CLOEXEC)), 0);
-            if(nfd >= 0) {
-                return std::make_shared<HostFd>(nfd, flink->target->path);
+        if(flink->target->is_plain_host_fd()) {
+            const auto& src = static_cast<const HostFd&>(*flink->target);
+            int hfd = src.host_fd();
+            int hf = guest_open_flags((unsigned)flags & ~(BPF_O_NOFOLLOW | BPF_O_CLOEXEC));
+            int orig = ::fcntl(hfd, F_GETFL);
+            bool orig_path = (orig >= 0) && ((orig & O_PATH) != 0);
+            bool req_path = (hf & O_PATH) != 0;
+            // chroot 下对 root 外继承的宿主 fd（如重定向的 stdin/stdout/管道）禁止经
+            // /proc/self/fd/N 重开提权（扩大读写权限、O_PATH 提权或破坏 O_APPEND）。
+            if(is_chroot_anchored() && src.external_) {
+                if(!req_path) {
+                    int orig_acc = (orig >= 0 && !orig_path) ? (orig & O_ACCMODE) : -1;
+                    int req_acc = hf & O_ACCMODE;
+                    bool has_r  = (orig_acc == O_RDONLY || orig_acc == O_RDWR);
+                    bool has_w  = (orig_acc == O_WRONLY || orig_acc == O_RDWR);
+                    bool want_r = (req_acc == O_RDONLY || req_acc == O_RDWR);
+                    bool want_w = (req_acc == O_WRONLY || req_acc == O_RDWR);
+                    bool orig_append = (orig >= 0) && ((orig & O_APPEND) != 0);
+                    bool bad_append = orig_append && ((want_w && !(hf & O_APPEND)) || (hf & O_TRUNC));
+                    if(orig_path || (req_acc != O_RDONLY && req_acc != O_WRONLY && req_acc != O_RDWR) ||
+                       (want_r && !has_r) || (want_w && !has_w) || ((hf & O_TRUNC) && !has_w) || bad_append) {
+                        errno = EACCES;
+                        return nullptr;
+                    }
+                }
             }
-            // 失败原因属"重开被拒"（如访问模式提权 EACCES）则如实上抛；仅 host 无
-            // /proc（ENOENT/ENOTDIR）时退回 clone。
-            if(errno != ENOENT && errno != ENOTDIR) return nullptr;
+            bool is_tmpfile = !req_path && is_host_tmpfile((unsigned)hf);
+            if(is_tmpfile && !src.is_mutable_host_fd()) {
+                errno = EROFS;
+                return nullptr;
+            }
+            mode_t omode = is_tmpfile ? (mode & 07777) : 0;
+            int nfd = ::openat(AT_FDCWD, proc_fd_path(hfd).c_str(), hf, omode);
+            if(nfd >= 0) {
+                return std::make_shared<HostFd>(nfd, is_tmpfile ? std::string() : src.path, src.external_);
+            }
+            // 仅宿主确实无 /proc/self/fd 时退回 clone（chroot 启动已校验 /proc/self/fd 存在）；
+            // 其余错误（如普通文件传 O_DIRECTORY 报 ENOTDIR、提权报 EACCES）一律如实上抛。
+            int err = errno;
+            if(is_chroot_anchored() || (err != ENOENT && err != ENOTDIR) ||
+               ::access("/proc/self/fd", F_OK) == 0) {
+                errno = err;
+                return nullptr;
+            }
         }
         if(dynamic_cast<const SignalFd*>(flink->target.get())) {
             errno = EACCES;
             return nullptr;
         }
+        // O_PATH 打开的虚拟设备（/dev/tty、/dev/console、/dev/ptmx、/dev/pts/N）以非 O_PATH
+        // 重开时回走 DevFd::open，既保持语义又不绕过 ctty / ptmx_registry 隔离。
+        if(auto dfd = dynamic_cast<const DevFd*>(flink->target.get())) {
+            int orig = ::fcntl(dfd->host_fd(), F_GETFL);
+            if(orig >= 0 && (orig & O_PATH) && !(flags & BPF_O_PATH)) {
+                if(dfd->path.empty()) {
+                    errno = EACCES;
+                    return nullptr;
+                }
+                return DevFd::open(dfd->path, flags & ~(BPF_O_NOFOLLOW | BPF_O_CLOEXEC), mode, self);
+            }
+        }
         auto nf = flink->target->clone();
         if(!nf) return nullptr;   // errno 已由 clone 设（dup 失败 EMFILE 等）
-        // O_TRUNC 仅对可截断文件生效（Linux：pipe 等 FIFO 忽略之），失败 EINVAL/ESPIPE 放行。
-        if(flags & BPF_O_TRUNC) {
+        // O_TRUNC 仅对可截断文件生效（Linux：pipe 等 FIFO 忽略之，O_PATH 忽略之），失败 EINVAL/ESPIPE 放行。
+        if(!(flags & BPF_O_PATH) && (flags & BPF_O_TRUNC)) {
             int rc = nf->ftruncate(0);
             if(rc < 0 && rc != -EINVAL && rc != -ESPIPE) {
                 errno = -rc; 
@@ -630,8 +676,8 @@ std::shared_ptr<Fd> ProcPath::open(int flags, mode_t mode) {
         }
         return nf;
     }
-    // /proc/[pid]/exe：重开目标 vm 持有的 exe fd（host /proc/self/fd/N 形式）
-    // host 无 /proc（ENOENT/ENOTDIR）时退回 open(exe_path)
+    // /proc/[pid]/exe：重开目标 vm 持有的 exe fd（host /proc/self/fd/N 形式），
+    // host 无 /proc（ENOENT/ENOTDIR）时退回 ::dup(img->fd)。
     // 僵尸（image 空）判定先于 ETXTBSY：Linux 链接解析失败（proc_pid_get_link）优先于
     // writecount 检查。一次 image() 快照贯穿判活与取 fd：持快照期间 fd 被钉住，
     // 不与目标 run() 退出释放引用竞争。
@@ -645,43 +691,61 @@ std::shared_ptr<Fd> ProcPath::open(int flags, mode_t mode) {
             errno = ENOENT;
             return nullptr;
         }
-        if(flags & (BPF_O_WRONLY | BPF_O_RDWR)) {
+        if(!(flags & BPF_O_PATH) && (flags & (BPF_O_WRONLY | BPF_O_RDWR | BPF_O_TRUNC))) {
             errno = ETXTBSY;
             return nullptr;
         }
-        char p[32];
-        snprintf(p, sizeof(p), "/proc/self/fd/%d", img->fd);
         int hf = guest_open_flags((unsigned)flags & ~(BPF_O_NOFOLLOW | BPF_O_CLOEXEC));
-        int nfd = ::openat(AT_FDCWD, p, hf, 0);
-        if(nfd < 0 && (errno == ENOENT || errno == ENOTDIR)) {
-            nfd = ::open(img->exe.c_str(), hf, 0);
+        int nfd = ::openat(AT_FDCWD, proc_fd_path(img->fd).c_str(), hf, 0);
+        if(nfd < 0 && !is_chroot_anchored() && (errno == ENOENT || errno == ENOTDIR)) {
+            int err = errno;
+            if(::access("/proc/self/fd", F_OK) != 0) {
+                // 宿主无 /proc 挂载时的兜底：直接 dup 已打开的 exe fd（同 inode）。
+                nfd = ::dup(img->fd);
+            } else {
+                errno = err;
+            }
         }
-        if(nfd < 0) return nullptr;   // errno 已由 openat/open 设
-        return std::make_shared<HostFd>(nfd, (*elink)());   // path = ps->exe_path（guest 视角）
+        if(nfd < 0) return nullptr;   // errno 已由 openat/dup 设
+        bool ext = is_chroot_anchored() && !fd_in_root(nfd);
+        return std::make_shared<HostFd>(nfd, (*elink)(), ext);   // path = ps->exe_path（guest 视角）
     }
-    // /proc 整棵只读：任何写/截断访问一律 EROFS（与 Linux 只读 procfs 挂载一致）。
-    if(flags & (BPF_O_WRONLY | BPF_O_RDWR | BPF_O_TRUNC | BPF_O_APPEND)) {
-        errno = EROFS;
-        return nullptr;
-    }
-    // 末段符号链接 follow：O_NOFOLLOW 自查判 ELOOP（do_openat 不看此 flag，虚拟符号链接
-    // 须自查；仅末段，escape 的中间段链接不受影响）。target 经 resolve_symlink 规范成
-    // 绝对 guest 路径后经 ResolvePath 重解析，返回真实 fd。
+    // 末段符号链接 follow：先于只读/tmpfile 检查，使 /proc/self/cwd、/proc/self/root 等指向
+    // 宿主目录的链接能透传 O_TMPFILE/写检查到 HostPath；指向 /proc 内部的链接递归后再受只读拦截。
     if(auto link = node.as<LinkGen>()) {
         if(flags & BPF_O_NOFOLLOW) { errno = ELOOP; return nullptr; }
         std::string target = resolve_symlink(guest, (*link)());
         if(target.empty()) { errno = ENOENT; return nullptr; }
         return ResolvePath(self, target)->open(flags, mode);
     }
+    if(!(flags & BPF_O_PATH)) {
+        if(is_bpf_tmpfile((unsigned)flags)) {
+            errno = EOPNOTSUPP;
+            return nullptr;
+        }
+        // /proc 整棵只读：任何写/截断访问一律 EROFS（与 Linux 只读 procfs 挂载一致）。
+        if(flags & (BPF_O_WRONLY | BPF_O_RDWR | BPF_O_TRUNC | BPF_O_APPEND)) {
+            errno = EROFS;
+            return nullptr;
+        }
+    }
     if(auto dir = node.as<DirGen>()) {
+        if(!(flags & BPF_O_PATH) && (flags & BPF_O_CREAT)) {
+            errno = (flags & BPF_O_EXCL) ? EEXIST : EISDIR;
+            return nullptr;
+        }
         std::vector<std::pair<std::string, unsigned char>> entries;
         for(auto& [name, gen] : (*dir)()) {
             entries.emplace_back(name, gen_dtype(gen));
         }
-        return std::make_shared<VirtualDir>(guest, std::move(entries));
+        return std::make_shared<VirtualDir>(std::move(canonical), std::move(entries));
     }
     if(auto file = node.as<FileGen>()) {
-        return std::make_shared<ProcFile>(guest, *file);
+        if(!(flags & BPF_O_PATH) && (flags & BPF_O_CREAT) && (flags & BPF_O_EXCL)) {
+            errno = EEXIST;
+            return nullptr;
+        }
+        return std::make_shared<ProcFile>(std::move(canonical), *file);
     }
     errno = EINVAL;
     return nullptr;
@@ -768,6 +832,81 @@ int ProcPath::access(int mode, int flags) {
         return ResolvePath(self, escape)->access(mode, flags);
     }
     return node.as<NoneGen>() ? -ENOENT : 0;
+}
+
+// /proc/[pid]/fd/N、exe 与 LinkGen（如 /proc/self/cwd）的 chmod follow 符号链接作用于目标
+// 文件（真内核语义；嵌套构建的 chroot chmod 依赖此穿透，见 HostPath::chmod）；不存在
+// 节点返 ENOENT，其余只读 proc 条目返 EROFS。
+int ProcPath::chmod(mode_t mode) {
+    std::string escape;
+    auto node = lookup(self, guest, escape);
+    if(!escape.empty()) {
+        return ResolvePath(self, escape)->chmod(mode);
+    }
+    if(node.as<NoneGen>()) {
+        return -ENOENT;
+    }
+    if(auto flink = node.as<FdLinkGen>()) {
+        if(!flink->target->is_mutable_host_fd()) return -EROFS;
+        return ::fchmodat(AT_FDCWD, proc_fd_path(flink->target->host_fd()).c_str(), mode, 0) == -1 ? -errno : 0;
+    }
+    if(auto elink = node.as<ExeLinkGen>()) {
+        auto img = elink->target ? elink->target->image() : nullptr;
+        if(!img || img->fd < 0) return -ENOENT;
+        if(!fd_in_root(img->fd)) return -EROFS;
+        return ::fchmodat(AT_FDCWD, proc_fd_path(img->fd).c_str(), mode, 0) == -1 ? -errno : 0;
+    }
+    if(auto link = node.as<LinkGen>()) {
+        std::string target = resolve_symlink(guest, (*link)());
+        if(target.empty()) return -ENOENT;
+        return ResolvePath(self, target)->chmod(mode);
+    }
+    return -EROFS;
+}
+
+// /proc/[pid]/fd/N 与 exe 在 AT_SYMLINK_FOLLOW 下允许硬链接到目标文件（嵌套构建的 chroot
+// HostPath::link 经此穿透到外层宿主的 host fd）；其余 proc 路径跨挂载点返 EXDEV。
+int ProcPath::link(const Path& other, int flags) {
+    if(flags & ~(AT_SYMLINK_FOLLOW | AT_EMPTY_PATH)) {
+        return -EINVAL;
+    }
+    std::string escape;
+    auto node = lookup(self, guest, escape);
+    if(!escape.empty()) {
+        return ResolvePath(self, escape)->link(other, flags);
+    }
+    if(node.as<NoneGen>()) {
+        return -ENOENT;
+    }
+    if(flags & AT_SYMLINK_FOLLOW) {
+        if(auto flink = node.as<FdLinkGen>()) {
+            if(!flink->target->is_mutable_host_fd()) return -EXDEV;
+            return host_link_from_fd(flink->target->host_fd(), other);
+        }
+        if(auto elink = node.as<ExeLinkGen>()) {
+            auto img = elink->target ? elink->target->image() : nullptr;
+            if(!img || img->fd < 0) return -ENOENT;
+            if(!fd_in_root(img->fd)) return -EXDEV;
+            return host_link_from_fd(img->fd, other);
+        }
+        if(auto link = node.as<LinkGen>()) {
+            std::string target = resolve_symlink(guest, (*link)());
+            if(target.empty()) return -ENOENT;
+            return ResolvePath(self, target)->link(other, flags);
+        }
+    }
+    return -EXDEV;
+}
+
+Path::NodeKind ProcPath::inspect_virtual(std::string* target_out) const {
+    std::string escape;
+    auto node = lookup(self, guest, escape);
+    if(!escape.empty() || node.as<NoneGen>()) return NodeKind::Missing;
+    if(auto link = node.as<LinkGen>()) {
+        if(target_out) *target_out = (*link)();
+        return link->magic ? NodeKind::MagicLink : NodeKind::Symlink;
+    }
+    return node.as<DirGen>() ? NodeKind::Dir : NodeKind::Other;
 }
 
 

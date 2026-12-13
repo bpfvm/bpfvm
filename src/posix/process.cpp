@@ -1,4 +1,5 @@
 #include "posix_internal.h"
+#include "root_fs.h"
 #include <sys/wait.h>    // WEXITED/WSTOPPED/WNOWAIT（waitid 选项标志）
 #include <sys/prctl.h>   // PR_SET_NAME/PR_GET_NAME
 
@@ -118,9 +119,12 @@ int64_t PosixSyscall::exec_common(vm* v, int dirfd, const std::string& path,
         return -errno;
     }
     std::string guest_abs = exe->path;
-    std::string host_path = guest_abs;
-    if(!ps->root.empty()) {
-        host_path = std::filesystem::path(ps->root + guest_abs).lexically_normal().string();
+    // host_path 仅作 image()->exe 的记录（guest_view 剥前缀后给诊断/ps 用），文件
+    // 内容一律经上面锚定打开的 exe fd 读取；chroot 下隐藏 root 外宿主路径。
+    std::string host_path;
+    if(!read_fd_path(exe->host_fd(), host_path) ||
+       (is_chroot_anchored() && !path_in_root(host_path))) {
+        host_path = guest_abs;
     }
 
     // shebang（#!）脚本在 load_elf 之前探测：走 ELF 失败路径会向 stderr 打加载诊断。
