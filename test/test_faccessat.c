@@ -12,6 +12,7 @@
 #include <unistd.h>
 #include <fcntl.h>
 #include <errno.h>
+#include <sys/syscall.h>
 
 int main(void) {
     /* 创建一个 guest 可读的样本文件 */
@@ -46,6 +47,23 @@ int main(void) {
     if (faccessat(AT_FDCWD, "/no/such/path", R_OK, 0) == 0) {
         printf("faccessat(/no/such/path) unexpectedly succeeded\n");
         return 1;
+    }
+
+    /* -  直接 3 参 SYS_faccessat（验证 VM 不读未初始化 r4） */
+    if (syscall(SYS_faccessat, AT_FDCWD, "faccessat_sample", R_OK) != 0) {
+        printf("syscall(SYS_faccessat, sample, R) failed errno=%d\n", errno);
+        return 1;
+    }
+    /* -  4 参 faccessat(..., AT_SYMLINK_NOFOLLOW) 走 SYS_faccessat2 */
+    unlink("faccessat_dangling");
+    if (symlink("/no/such/target_fac", "faccessat_dangling") == 0) {
+        if (faccessat(AT_FDCWD, "faccessat_dangling", F_OK, AT_SYMLINK_NOFOLLOW) != 0) {
+            printf("faccessat(dangling, F_OK, AT_SYMLINK_NOFOLLOW) failed errno=%d\n", errno);
+            unlink("faccessat_dangling");
+            unlink("faccessat_sample");
+            return 1;
+        }
+        unlink("faccessat_dangling");
     }
 
     unlink("faccessat_sample");
