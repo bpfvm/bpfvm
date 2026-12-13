@@ -10,6 +10,7 @@
 #include "x86_emitter.h"
 #include "include/bpf_fp.h"
 
+#include <algorithm>
 #include <cstdint>
 #include <cstring>
 
@@ -72,34 +73,28 @@ void X86Emitter::mov_rip_literal(uint8_t dst, size_t data_off) {
 //   R11 >= 8，所以需要 REX.X 位
 // ---------------------------------------------------------------------------
 
-void X86Emitter::sib_op_rax(uint8_t opcode, int32_t disp) {
-    // op rax, [rbp + r11 + disp32]
-    // REX.W=1, REX.X=1 (R11 index): 0x4A
-    emit8(0x4A); emit8(opcode);
-    emit8(0x84);  // ModRM: mod=10, reg=RAX(0), rm=100(SIB)
-    emit8(0x1D);  // SIB: scale=00, index=R11(011), base=RBP(101)
-    emit32(disp);
+static inline bool is_simple_mov(const bpf_insn& ins) {
+    uint8_t cls = ins.code & 0x07;
+    uint8_t op  = ins.code & 0xf0;
+    return (cls == BPF_ALU || cls == BPF_ALU64) && op == BPF_MOV &&
+           ins.off == 0 && ins.dst_reg < 10;
 }
 
-void X86Emitter::sib_test_dword(int32_t disp, uint32_t imm) {
-    // test dword [rbp + r11 + disp32], imm32
-    // REX.X=1 for R11: 0x42
-    emit8(0x42);
-    emit8(0xF7);
-    emit8(0x84);  // ModRM: mod=10, reg=0(test), rm=100(SIB)
-    emit8(0x1D);  // SIB: scale=00, index=R11(011), base=RBP(101)
-    emit32(disp);
-    emit32(imm);
+static inline bool is_cond_jmp_skip1(const bpf_insn& ins) {
+    uint8_t cls = ins.code & 0x07;
+    uint8_t op  = ins.code & 0xf0;
+    if (cls != BPF_JMP && cls != BPF_JMP32) return false;
+    if (op == BPF_JA || op == BPF_CALL || op == BPF_EXIT) return false;
+    return ins.off == 1;
 }
 
-void X86Emitter::sib_cmp_byte(int32_t disp, uint8_t imm) {
-    // cmp byte [rbp + r11 + disp32], imm8
-    emit8(0x42);
-    emit8(0x80);
-    emit8(0xBC);  // ModRM: mod=10, reg=7(cmp), rm=100(SIB)
-    emit8(0x1D);  // SIB: scale=00, index=R11(011), base=RBP(101)
+void X86Emitter::sib_op_reg(uint8_t opcode, uint8_t reg, int32_t disp) {
+    // op reg, [rbp + r11 + disp32]
+    emit8(rex(true, reg >= 8, true, false));
+    emit8(opcode);
+    emit8(modrm(2, reg & 7, 4));  // mod=10, rm=100(SIB)
+    emit8(0x1D);                  // SIB: scale=00, index=R11(011), base=RBP(101)
     emit32(disp);
-    emit8(imm);
 }
 
 // ---------------------------------------------------------------------------
@@ -127,7 +122,7 @@ void X86Emitter::store_bpf(uint8_t bpf_reg, uint8_t x86_src) {
 // ---------------------------------------------------------------------------
 
 void X86Emitter::flush_to_vm() {
-    for (int i = 0; i < 10; i++) {
+    for (int i = 0; i < 11; i++) {
         store_r64((int32_t)(off_reg_ + i * 8), BPF_REG_MAP[i]);
     }
 }
@@ -157,6 +152,277 @@ void X86Emitter::restore_caller_saved() {
 }
 
 // ---------------------------------------------------------------------------
+// Direct physical-register x86_64 primitives
+// ---------------------------------------------------------------------------
+
+void X86Emitter::lea_reg_base_disp(uint8_t dst, uint8_t base, int32_t disp) {
+    if (disp == 0) {
+        if (base != dst) mov_r64(dst, base);
+        return;
+    }
+    emit8(rex(true, dst >= 8, false, base >= 8));
+    emit8(0x8D);
+    bool d8 = (disp >= -128 && disp <= 127);
+    emit8(modrm(d8 ? 1 : 2, dst & 7, base & 7));
+    if ((base & 7) == 4) emit8(0x24); // SIB for RSP/R12
+    if (d8) emit8((uint8_t)(int8_t)disp);
+    else    emit32((uint32_t)disp);
+}
+
+void X86Emitter::lea_rax_base_disp(uint8_t base, int32_t disp) {
+    lea_reg_base_disp(X86::RAX, base, disp);
+}
+
+void X86Emitter::emit_modrm_base_disp(uint8_t base_x86, uint8_t reg_field, int32_t disp) {
+    uint8_t rm = base_x86 & 7;
+    if (disp == 0 && rm != 5) {
+        emit8(modrm(0, reg_field & 7, rm));
+        if (rm == 4) emit8(0x24);
+    } else if (disp >= -128 && disp <= 127) {
+        emit8(modrm(1, reg_field & 7, rm));
+        if (rm == 4) emit8(0x24);
+        emit8((uint8_t)(int8_t)disp);
+    } else {
+        emit8(modrm(2, reg_field & 7, rm));
+        if (rm == 4) emit8(0x24);
+        emit32((uint32_t)disp);
+    }
+}
+
+void X86Emitter::emit_rsp_mem_op(uint8_t opcode, uint8_t reg, int32_t disp) {
+    emit8(rex(true, reg >= 8, false, false));
+    emit8(opcode);
+    emit_modrm_base_disp(X86::RSP, reg, disp);
+}
+
+void X86Emitter::load_slot(uint8_t dst, int slot_idx) {
+    emit_rsp_mem_op(0x8B, dst, slot_idx * 8);
+}
+
+void X86Emitter::store_slot(int slot_idx, uint8_t src) {
+    emit_rsp_mem_op(0x89, src, slot_idx * 8);
+}
+
+void X86Emitter::cmp_reg_slot(uint8_t reg, int slot_idx) {
+    emit_rsp_mem_op(0x3B, reg, slot_idx * 8);
+}
+
+void X86Emitter::emit_ldx_at_base(uint8_t base_x86, uint8_t mode, uint8_t size_field, uint8_t dst, int32_t disp) {
+    bool b = (base_x86 >= 8);
+    if (mode == BPF_MEM) {
+        switch (size_field) {
+        case BPF_DW:
+            emit8(rex(true, dst >= 8, false, b));
+            emit8(0x8B); emit_modrm_base_disp(base_x86, dst, disp);
+            break;
+        case BPF_W:
+            if (dst >= 8 || b) emit8(rex(false, dst >= 8, false, b));
+            emit8(0x8B); emit_modrm_base_disp(base_x86, dst, disp);
+            break;
+        case BPF_H:
+            if (dst >= 8 || b) emit8(rex(false, dst >= 8, false, b));
+            emit8(0x0F); emit8(0xB7); emit_modrm_base_disp(base_x86, dst, disp);
+            break;
+        case BPF_B:
+            if (dst >= 8 || b) emit8(rex(false, dst >= 8, false, b));
+            emit8(0x0F); emit8(0xB6); emit_modrm_base_disp(base_x86, dst, disp);
+            break;
+        }
+    } else {
+        switch (size_field) {
+        case BPF_W:
+            emit8(rex(true, dst >= 8, false, b));
+            emit8(0x63); emit_modrm_base_disp(base_x86, dst, disp);
+            break;
+        case BPF_H:
+            emit8(rex(true, dst >= 8, false, b));
+            emit8(0x0F); emit8(0xBF); emit_modrm_base_disp(base_x86, dst, disp);
+            break;
+        case BPF_B:
+            emit8(rex(true, dst >= 8, false, b));
+            emit8(0x0F); emit8(0xBE); emit_modrm_base_disp(base_x86, dst, disp);
+            break;
+        }
+    }
+}
+
+void X86Emitter::emit_st_at_base(uint8_t base_x86, uint8_t size_field, int32_t imm, int32_t disp) {
+    bool b = (base_x86 >= 8);
+    switch (size_field) {
+    case BPF_DW:
+        emit8(rex(true, false, false, b));
+        emit8(0xC7); emit_modrm_base_disp(base_x86, 0, disp); emit32((uint32_t)imm);
+        break;
+    case BPF_W:
+        if (b) emit8(rex(false, false, false, true));
+        emit8(0xC7); emit_modrm_base_disp(base_x86, 0, disp); emit32((uint32_t)imm);
+        break;
+    case BPF_H:
+        emit8(0x66);
+        if (b) emit8(rex(false, false, false, true));
+        emit8(0xC7); emit_modrm_base_disp(base_x86, 0, disp); emit16((uint16_t)imm);
+        break;
+    case BPF_B:
+        if (b) emit8(rex(false, false, false, true));
+        emit8(0xC6); emit_modrm_base_disp(base_x86, 0, disp); emit8((uint8_t)imm);
+        break;
+    }
+}
+
+void X86Emitter::emit_stx_at_base(uint8_t base_x86, uint8_t size_field, uint8_t src, int32_t disp) {
+    bool b = (base_x86 >= 8);
+    switch (size_field) {
+    case BPF_DW:
+        emit8(rex(true, src >= 8, false, b));
+        emit8(0x89); emit_modrm_base_disp(base_x86, src, disp);
+        break;
+    case BPF_W:
+        if (src >= 8 || b) emit8(rex(false, src >= 8, false, b));
+        emit8(0x89); emit_modrm_base_disp(base_x86, src, disp);
+        break;
+    case BPF_H:
+        emit8(0x66);
+        if (src >= 8 || b) emit8(rex(false, src >= 8, false, b));
+        emit8(0x89); emit_modrm_base_disp(base_x86, src, disp);
+        break;
+    case BPF_B:
+        if (src >= 4 || b) emit8(rex(false, src >= 8, false, b));
+        emit8(0x88); emit_modrm_base_disp(base_x86, src, disp);
+        break;
+    }
+}
+
+bool X86Emitter::is_inline_softfp(uint32_t imm) {
+    switch (imm) {
+    case BPF_FP_ADD_D: case BPF_FP_SUB_D: case BPF_FP_MUL_D: case BPF_FP_DIV_D:
+    case BPF_FP_ADD_F: case BPF_FP_SUB_F: case BPF_FP_MUL_F: case BPF_FP_DIV_F:
+    case BPF_FP_NEG_D: case BPF_FP_NEG_F:
+    case BPF_FP_SQRT_D: case BPF_FP_SQRT_F:
+    case BPF_FP_FABS_D: case BPF_FP_FABS_F:
+    case BPF_FP_COPYSIGN_D: case BPF_FP_COPYSIGN_F:
+    case BPF_FP_D2SI: case BPF_FP_D2DI: case BPF_FP_F2SI: case BPF_FP_F2DI:
+    case BPF_FP_DI2D: case BPF_FP_SI2D: case BPF_FP_DI2F: case BPF_FP_SI2F:
+    case BPF_FP_EXTEND: case BPF_FP_TRUNC:
+    case BPF_FP_CMP_D: case BPF_FP_CMP_F:
+    case BPF_FP_UNORD_D: case BPF_FP_UNORD_F:
+    case BPF_FP_UMULH:
+        return true;
+    default:
+        return false;
+    }
+}
+
+void X86Emitter::alu_rr(uint8_t opcode, uint8_t dst, uint8_t src, bool is_64) {
+    if (is_64 || dst >= 8 || src >= 8)
+        emit8(rex(is_64, src >= 8, false, dst >= 8));
+    emit8(opcode);
+    emit8(modrm(3, src & 7, dst & 7));
+}
+
+void X86Emitter::alu_ri(uint8_t slash, uint8_t dst, int32_t imm, bool is_64) {
+    if (is_64 || dst >= 8)
+        emit8(rex(is_64, false, false, dst >= 8));
+    if (imm >= -128 && imm <= 127) {
+        emit8(0x83);
+        emit8(modrm(3, slash, dst & 7));
+        emit8((uint8_t)(int8_t)imm);
+    } else {
+        emit8(0x81);
+        emit8(modrm(3, slash, dst & 7));
+        emit32((uint32_t)imm);
+    }
+}
+
+void X86Emitter::imul_rr(uint8_t dst, uint8_t src, bool is_64) {
+    if (is_64 || dst >= 8 || src >= 8)
+        emit8(rex(is_64, dst >= 8, false, src >= 8));
+    emit8(0x0F); emit8(0xAF);
+    emit8(modrm(3, dst & 7, src & 7));
+}
+
+void X86Emitter::imul_ri(uint8_t dst, int32_t imm, bool is_64) {
+    if (is_64 || dst >= 8)
+        emit8(rex(is_64, dst >= 8, false, dst >= 8));
+    if (imm >= -128 && imm <= 127) {
+        emit8(0x6B);
+        emit8(modrm(3, dst & 7, dst & 7));
+        emit8((uint8_t)(int8_t)imm);
+    } else {
+        emit8(0x69);
+        emit8(modrm(3, dst & 7, dst & 7));
+        emit32((uint32_t)imm);
+    }
+}
+
+void X86Emitter::shift_r_imm(uint8_t slash, uint8_t dst, uint8_t count, bool is_64) {
+    if (is_64 || dst >= 8)
+        emit8(rex(is_64, false, false, dst >= 8));
+    emit8(0xC1);
+    emit8(modrm(3, slash, dst & 7));
+    emit8(count);
+}
+
+void X86Emitter::shift_r_cl(uint8_t slash, uint8_t dst, bool is_64) {
+    if (is_64 || dst >= 8)
+        emit8(rex(is_64, false, false, dst >= 8));
+    emit8(0xD3);
+    emit8(modrm(3, slash, dst & 7));
+}
+
+void X86Emitter::neg_r(uint8_t dst, bool is_64) {
+    if (is_64 || dst >= 8)
+        emit8(rex(is_64, false, false, dst >= 8));
+    emit8(0xF7);
+    emit8(modrm(3, 3, dst & 7));
+}
+
+void X86Emitter::mov_r_imm(uint8_t dst, int32_t imm, bool is_64) {
+    if (imm == 0) {
+        if (dst >= 8) emit8(rex(false, true, false, true));
+        emit8(0x31);
+        emit8(modrm(3, dst & 7, dst & 7));
+    } else if (!is_64 || imm > 0) {
+        if (dst >= 8) emit8(rex(false, false, false, true));
+        emit8(0xB8 + (dst & 7));
+        emit32((uint32_t)imm);
+    } else {
+        emit8(rex(true, false, false, dst >= 8));
+        emit8(0xC7);
+        emit8(modrm(3, 0, dst & 7));
+        emit32((uint32_t)imm);
+    }
+}
+
+void X86Emitter::mov_r_imm64(uint8_t dst, uint64_t imm) {
+    if (imm == 0) {
+        mov_r_imm(dst, 0, false);
+    } else if (imm <= 0xFFFFFFFFULL) {
+        if (dst >= 8) emit8(rex(false, false, false, true));
+        emit8(0xB8 + (dst & 7));
+        emit32((uint32_t)imm);
+    } else {
+        emit8(rex(true, false, false, dst >= 8));
+        emit8(0xB8 + (dst & 7));
+        emit64(imm);
+    }
+}
+
+void X86Emitter::test_rr(uint8_t dst, uint8_t src, bool is_64) {
+    if (is_64 || dst >= 8 || src >= 8)
+        emit8(rex(is_64, src >= 8, false, dst >= 8));
+    emit8(0x85);
+    emit8(modrm(3, src & 7, dst & 7));
+}
+
+void X86Emitter::test_ri(uint8_t dst, int32_t imm, bool is_64) {
+    if (is_64 || dst >= 8)
+        emit8(rex(is_64, false, false, dst >= 8));
+    emit8(0xF7);
+    emit8(modrm(3, 0, dst & 7));
+    emit32((uint32_t)imm);
+}
+
+// ---------------------------------------------------------------------------
 // Register-to-register MOV
 // ---------------------------------------------------------------------------
 
@@ -179,73 +445,6 @@ void X86Emitter::mov_r32(uint8_t dst, uint8_t src) {
     emit8(modrm(3, src & 7, dst & 7));
 }
 
-// --- ALU64 reg,reg (operate on RAX with RCX as source) ---
-
-void X86Emitter::add64()  { emit8(0x48); emit8(0x01); emit8(0xC8); }
-void X86Emitter::sub64()  { emit8(0x48); emit8(0x29); emit8(0xC8); }
-void X86Emitter::or64()   { emit8(0x48); emit8(0x09); emit8(0xC8); }
-void X86Emitter::and64()  { emit8(0x48); emit8(0x21); emit8(0xC8); }
-void X86Emitter::xor64()  { emit8(0x48); emit8(0x31); emit8(0xC8); }
-void X86Emitter::mul64()  { emit8(0x48); emit8(0x0F); emit8(0xAF); emit8(0xC1); }
-void X86Emitter::neg64()  { emit8(0x48); emit8(0xF7); emit8(0xD8); }
-
-void X86Emitter::shl64_cl() { emit8(0x48); emit8(0xD3); emit8(0xE0); }
-void X86Emitter::shr64_cl() { emit8(0x48); emit8(0xD3); emit8(0xE8); }
-void X86Emitter::sar64_cl() { emit8(0x48); emit8(0xD3); emit8(0xF8); }
-
-// --- ALU64 reg,imm32 (operate on RAX) ---
-
-void X86Emitter::add64_imm(int32_t imm)  { emit8(0x48); emit8(0x05); emit32(imm); }
-void X86Emitter::sub64_imm(int32_t imm)  { emit8(0x48); emit8(0x2D); emit32(imm); }
-void X86Emitter::or64_imm(int32_t imm)   { emit8(0x48); emit8(0x0D); emit32(imm); }
-void X86Emitter::and64_imm(int32_t imm)  { emit8(0x48); emit8(0x25); emit32(imm); }
-void X86Emitter::xor64_imm(int32_t imm)  { emit8(0x48); emit8(0x35); emit32(imm); }
-
-void X86Emitter::shl64_imm(uint8_t c) { emit8(0x48); emit8(0xC1); emit8(0xE0); emit8(c); }
-void X86Emitter::shr64_imm(uint8_t c) { emit8(0x48); emit8(0xC1); emit8(0xE8); emit8(c); }
-void X86Emitter::sar64_imm(uint8_t c) { emit8(0x48); emit8(0xC1); emit8(0xF8); emit8(c); }
-
-void X86Emitter::mul64_imm(int32_t imm) { emit8(0x48); emit8(0x69); emit8(0xC0); emit32(imm); }
-
-// --- ALU32 reg,reg ---
-
-void X86Emitter::add32()  { emit8(0x01); emit8(0xC8); }
-void X86Emitter::sub32()  { emit8(0x29); emit8(0xC8); }
-void X86Emitter::or32()   { emit8(0x09); emit8(0xC8); }
-void X86Emitter::and32()  { emit8(0x21); emit8(0xC8); }
-void X86Emitter::xor32()  { emit8(0x31); emit8(0xC8); }
-void X86Emitter::mul32()  { emit8(0x0F); emit8(0xAF); emit8(0xC1); }
-void X86Emitter::neg32()  { emit8(0xF7); emit8(0xD8); }
-
-void X86Emitter::shl32_cl() { emit8(0xD3); emit8(0xE0); }
-void X86Emitter::shr32_cl() { emit8(0xD3); emit8(0xE8); }
-void X86Emitter::sar32_cl() { emit8(0xD3); emit8(0xF8); }
-
-// --- ALU32 reg,imm32 ---
-
-void X86Emitter::add32_imm(int32_t imm)  { emit8(0x05); emit32(imm); }
-void X86Emitter::sub32_imm(int32_t imm)  { emit8(0x2D); emit32(imm); }
-void X86Emitter::or32_imm(int32_t imm)   { emit8(0x0D); emit32(imm); }
-void X86Emitter::and32_imm(int32_t imm)  { emit8(0x25); emit32(imm); }
-void X86Emitter::xor32_imm(int32_t imm)  { emit8(0x35); emit32(imm); }
-
-void X86Emitter::shl32_imm(uint8_t c) { emit8(0xC1); emit8(0xE0); emit8(c); }
-void X86Emitter::shr32_imm(uint8_t c) { emit8(0xC1); emit8(0xE8); emit8(c); }
-void X86Emitter::sar32_imm(uint8_t c) { emit8(0xC1); emit8(0xF8); emit8(c); }
-
-void X86Emitter::mul32_imm(int32_t imm) { emit8(0x69); emit8(0xC0); emit32(imm); }
-
-// --- CMP / TEST (RAX vs RCX or immediate) ---
-
-void X86Emitter::cmp64()          { emit8(0x48); emit8(0x39); emit8(0xC8); }
-void X86Emitter::cmp64_imm(int32_t imm) { emit8(0x48); emit8(0x3D); emit32(imm); }
-void X86Emitter::cmp32()          { emit8(0x39); emit8(0xC8); }
-void X86Emitter::cmp32_imm(int32_t imm) { emit8(0x3D); emit32(imm); }
-void X86Emitter::test64()         { emit8(0x48); emit8(0x85); emit8(0xC8); }
-void X86Emitter::test64_imm(int32_t imm) { emit8(0x48); emit8(0xA9); emit32(imm); }
-void X86Emitter::test32()         { emit8(0x85); emit8(0xC8); }
-void X86Emitter::test32_imm(int32_t imm) { emit8(0xA9); emit32(imm); }
-
 // --- Control flow ---
 
 void X86Emitter::jcc_rel32(uint8_t cc) { emit8(0x0F); emit8(cc); emit32(0); }
@@ -255,23 +454,6 @@ void X86Emitter::jmp_rel32() { emit8(0xE9); emit32(0); }
 
 void X86Emitter::mov_rax_imm64(uint64_t val) {
     emit8(0x48); emit8(0xB8); emit64(val);
-}
-
-void X86Emitter::store_imm64(int32_t disp, int32_t imm) {
-    // mov qword [rbp + disp32], imm32 (sign-extended)
-    emit8(0x48); emit8(0xC7); emit8(modrm(2, 0, X86::RBP));
-    emit32(disp); emit32(imm);
-}
-
-void X86Emitter::store_imm32_zext(int32_t disp, int32_t imm) {
-    if (imm >= 0) {
-        store_imm64(disp, imm);
-    } else {
-        // 负的 imm32 不能用 sign-extended store（结果是负数），
-        // 先 mov eax, imm32（零扩展），再 store
-        emit8(0xB8); emit32(imm);
-        store_r64(disp, X86::RAX);
-    }
 }
 
 void X86Emitter::call_helper(void* addr) {
@@ -298,19 +480,6 @@ void X86Emitter::push_reg(uint8_t r) {
 void X86Emitter::pop_reg(uint8_t r) {
     if (r >= 8) emit8(0x41);
     emit8(0x58 + (r & 7));
-}
-
-// ---------------------------------------------------------------------------
-// Helper call (div/mod): 将 RAX/RCX 映射到 System V ABI 参数位置
-// ---------------------------------------------------------------------------
-
-void X86Emitter::emit_helper_call(void* helper) {
-    // 入口假设：RAX=被除数, RCX=除数, EDX=off (已由调用方设置)
-    // System V ABI: RDI=arg1, RSI=arg2, RDX=arg3
-    // 但 RDI=BPF r3, RSI=BPF r4 — 调用 helper 前必须已 spill
-    emit8(0x48); emit8(0x89); emit8(0xC7);  // mov rdi, rax
-    emit8(0x48); emit8(0x89); emit8(0xCE);  // mov rsi, rcx
-    call_helper(helper);
 }
 
 // ---------------------------------------------------------------------------
@@ -604,214 +773,1359 @@ void X86Emitter::emit_inline_div(bool is_64, bool is_unsigned, bool is_mod) {
     pop_reg(X86::RDX);
 }
 //
-// 快速路径：查 TLB，命中则直接得到 host 指针
-// 慢速路径：push/pop caller-saved 寄存器，调用 helper_mmu
+// 快速路径：单分支查 TLB（覆盖边界/回绕/写权限/CoW），命中直接加 host_delta，无 jmp；
+// 慢速路径：延迟到函数末尾 emit_cold_stubs() 发射，保持热路径线性紧凑。
 // ---------------------------------------------------------------------------
+
+void X86Emitter::emit_tlb_index_r11(uint8_t addr_x86) {
+    // Compute TLB byte offset into R11: ((addr >> 12) & (TLB_SIZE-1)) * 32 = (addr >> 7) & 0xFFE0
+    constexpr int tlb_shift = 12 - __builtin_ctz(sizeof(TlbEntry));
+    constexpr uint32_t tlb_mask = (uint32_t)((TLB_SIZE - 1) << __builtin_ctz(sizeof(TlbEntry)));
+    if (addr_x86 != X86::R11) mov_r64(X86::R11, addr_x86);
+    emit8(0x49); emit8(0xC1); emit8(0xEB); emit8(tlb_shift);
+    emit8(0x41); emit8(0x81); emit8(0xE3); emit32(tlb_mask);
+}
+
+std::vector<size_t> X86Emitter::emit_stack_fast_check(int32_t min_off, int32_t span) {
+    std::vector<size_t> misses;
+    lea_reg_base_disp(X86::RCX, X86::R15, min_off - (int32_t)STACK_BASE);
+    emit8(0x48); emit8(0x3B); emit8(modrm(2, X86::RCX, X86::RBP));
+    emit32((uint32_t)off_stack_limit_w_);
+    misses.push_back(size());
+    jcc_rel32(0x83);                                         // JAE .miss
+    if (span > 8) {
+        alu_ri(0, X86::RCX, span - 8, true);
+        emit8(0x48); emit8(0x3B); emit8(modrm(2, X86::RCX, X86::RBP));
+        emit32((uint32_t)off_stack_limit_w_);
+        misses.push_back(size());
+        jcc_rel32(0x83);                                     // JAE .miss
+    }
+    mov_r64(X86::RAX, X86::R15);
+    emit8(0x48); emit8(0x03); emit8(modrm(2, X86::RAX, X86::RBP));
+    emit32((uint32_t)off_stack_host_delta_);
+    return misses;
+}
+
+uint8_t X86Emitter::emit_coalesced_base(const CoalescePlanEntry& ce) {
+    if (ce.mode == 1) {
+        emit_coalesce_check(ce);
+        return X86::RAX;
+    }
+    if (ce.mode == 3) {
+        invalidate_flags();
+        cmp_reg_slot(BPF_REG_MAP[ce.base_reg], ce.guest_slot);
+        size_t jne_off = size();
+        jcc_rel32(0x85);                                     // JNE .cold_guard
+        cold_guard_stubs_.push_back({jne_off, ce.insn_gpa});
+    }
+    if (r11_cached_slot_ == (int)ce.host_slot) {
+        return X86::R11;
+    }
+    if (rax_cached_slot_ != (int)ce.host_slot) {
+        load_slot(X86::RAX, ce.host_slot);
+        rax_cached_slot_ = ce.host_slot;
+        umulh_valid_ = false;
+    }
+    return X86::RAX;
+}
 
 MemAccessContext X86Emitter::begin_mem_access(uint8_t base_x86_reg,
                                                int16_t offset, int access_size, bool is_write) {
+    rax_cached_slot_ = -1;
+    r11_cached_slot_ = -1;
+    invalidate_flags();
+    umulh_valid_ = false;
     MemAccessContext ctx{};
+    ctx.access_size = access_size;
+    ctx.is_write = is_write;
+
+    // Fast path for stack pointer (BPF r10 = R15).
+    if (base_x86_reg == X86::R15) {
+        lea_reg_base_disp(X86::RCX, X86::R15, (int32_t)offset - (int32_t)STACK_BASE);
+        lea_rax_base_disp(X86::R15, (int32_t)offset);
+        emit8(0x48); emit8(0x3B); emit8(modrm(2, X86::RCX, X86::RBP));
+        emit32((uint32_t)off_stack_limit_w_);
+        ctx.miss_jumps.push_back(size());
+        jcc_rel32(0x83);                                     // JAE .cold_slow
+        if (access_size > 8) {
+            alu_ri(0, X86::RCX, access_size - 8, true);
+            emit8(0x48); emit8(0x3B); emit8(modrm(2, X86::RCX, X86::RBP));
+            emit32((uint32_t)off_stack_limit_w_);
+            ctx.miss_jumps.push_back(size());
+            jcc_rel32(0x83);                                 // JAE .cold_slow
+        }
+        emit8(0x48); emit8(0x03); emit8(modrm(2, X86::RAX, X86::RBP));
+        emit32((uint32_t)off_stack_host_delta_);
+        ctx.done_offset = size();
+        return ctx;
+    }
+
     int32_t tlb_off = (int32_t)off_tlb_;
 
-    if (base_x86_reg != X86::RAX) {
-        mov_r64(X86::RAX, base_x86_reg);
-    }
-    if (offset != 0) {
-        emit8(0x48); emit8(0x05); emit32((uint32_t)(int32_t)offset); // add rax, offset
-    }
-
-    // Compute TLB index into R11: tlb_index(addr) * sizeof(TlbEntry)
-    // tlb_index = ((addr>>12) ^ (addr>>20)) & (TLB_SIZE-1)
-    // mov r11, rax ; shr r11, 12
-    emit8(0x49); emit8(0x89); emit8(0xC3);
-    emit8(0x49); emit8(0xC1); emit8(0xEB); emit8(12);
-    // mov rcx, rax ; shr rcx, 20 ; xor r11, rcx
-    //   xor r11,rcx = REX.WB(0x49) 31 /r  ModRM=0xCB(mod=11 reg=001(rcx) r/m=011(r11+REX.B))
-    emit8(0x48); emit8(0x89); emit8(0xC1);
-    emit8(0x48); emit8(0xC1); emit8(0xE9); emit8(20);
-    emit8(0x49); emit8(0x31); emit8(0xCB);
-    // and r11d, (TLB_SIZE-1)
-    emit8(0x41); emit8(0x81); emit8(0xE3); emit32(TLB_SIZE - 1);
-    // shl r11d, shift  (TlbEntry size is power of 2)
-    if constexpr ((sizeof(TlbEntry) & (sizeof(TlbEntry) - 1)) == 0) {
-        constexpr int shift = __builtin_ctz(sizeof(TlbEntry));
-        emit8(0x41); emit8(0xC1); emit8(0xE3); emit8(shift);
-    } else {
-        // imul r11d, r11d, sizeof(TlbEntry)
-        emit8(0x45); emit8(0x69); emit8(0xDB); emit32(sizeof(TlbEntry));
+    // RAX = guest_addr = base + offset
+    lea_rax_base_disp(base_x86_reg, (int32_t)offset);
+    if (r10_private_spills_) {
+        size_t ov_jb = emit_r10_overlap_jb(X86::RAX, access_size, X86::RCX, X86::R11);
+        cold_guard_stubs_.push_back({ov_jb, entry_gpa_ + (uint64_t)cur_bpf_idx_ * sizeof(bpf_insn)});
     }
 
-    constexpr int32_t off_guest_base = (int32_t)offsetof(TlbEntry, guest_base);
-    constexpr int32_t off_guest_end  = (int32_t)offsetof(TlbEntry, guest_end);
-    constexpr int32_t off_host_base  = (int32_t)offsetof(TlbEntry, host_base);
-    constexpr int32_t off_flags      = (int32_t)offsetof(TlbEntry, flags);
-    constexpr int32_t off_cow        = (int32_t)offsetof(TlbEntry, cow);
+    emit_tlb_index_r11(X86::RAX);
 
-    // Bounds check 1: addr >= entry.guest_base
-    sib_op_rax(0x3B, tlb_off + off_guest_base);              // cmp rax, [rbp+r11+guest_base]
-    ctx.miss_jumps.push_back(size());
-    emit8(0x0F); emit8(0x82); emit32(0);                     // JB .slow
+    constexpr int32_t off_gb    = (int32_t)offsetof(TlbEntry, guest_base);
+    int32_t           off_lim   = is_write ? (int32_t)offsetof(TlbEntry, limit_w)
+                                           : (int32_t)offsetof(TlbEntry, limit_r);
+    constexpr int32_t off_delta = (int32_t)offsetof(TlbEntry, host_delta);
 
-    // Bounds check 2: addr + size <= entry.guest_end
-    // 使用 RCX（scratch）而非 RDX（BPF r5），避免破坏 BPF 寄存器
-    emit8(0x48); emit8(0x8D); emit8(0x88);                   // lea rcx, [rax + disp32]
-    emit32((uint32_t)access_size);
-    // 回绕检查：addr+size 溢出 2^64 时 rcx 反而变小，仅凭范围比较会误判命中
-    emit8(0x48); emit8(0x39); emit8(0xC1);                   // cmp rcx, rax
+    mov_r64(X86::RCX, X86::RAX);
+    sib_op_reg(0x2B, X86::RCX, tlb_off + off_gb);            // sub rcx, tlb.guest_base
+    sib_op_reg(0x3B, X86::RCX, tlb_off + off_lim);           // cmp rcx, tlb.limit
     ctx.miss_jumps.push_back(size());
-    emit8(0x0F); emit8(0x82); emit32(0);                     // JB .slow
-    // cmp rcx, [rbp + r11 + guest_end]
-    emit8(0x4A); emit8(0x3B);
-    emit8(0x8C);  // ModRM: mod=10, reg=RCX(1), rm=100(SIB)
-    emit8(0x1D);  // SIB: scale=00, index=R11(011), base=RBP(101)
-    emit32(tlb_off + off_guest_end);
-    ctx.miss_jumps.push_back(size());
-    emit8(0x0F); emit8(0x87); emit32(0);                     // JA .slow
+    jcc_rel32(0x83);                                         // JAE .cold_slow
 
-    if (is_write) {
-        // Write permission: flags & PF_W (0x2)
-        sib_test_dword(tlb_off + off_flags, 0x2);
+    if (access_size > 8) {
+        alu_ri(0, X86::RCX, access_size - 8, true);
+        sib_op_reg(0x3B, X86::RCX, tlb_off + off_lim);
         ctx.miss_jumps.push_back(size());
-        emit8(0x0F); emit8(0x84); emit32(0);                 // JZ .slow
-
-        // No CoW: !cow
-        sib_cmp_byte(tlb_off + off_cow, 0);
-        ctx.miss_jumps.push_back(size());
-        emit8(0x0F); emit8(0x85); emit32(0);                 // JNE .slow
+        jcc_rel32(0x83);                                     // JAE .cold_slow
     }
 
-    // TLB hit: host_ptr = host_base + (addr - guest_base)
-    sib_op_rax(0x2B, tlb_off + off_guest_base);              // sub rax, guest_base
-    sib_op_rax(0x03, tlb_off + off_host_base);               // add rax, host_base
+    // TLB hit: RAX = addr + host_delta
+    sib_op_rax(0x03, tlb_off + off_delta);
 
-    // JMP .done (rel32 placeholder)
-    ctx.done_jmp = size();
-    emit8(0xE9); emit32(0);
-
-    // --- Slow path: TLB miss ---
-    ctx.slow_start = size();
-
-    // 保存 caller-saved 的 BPF 寄存器（callee-saved 自动存活）
-    spill_caller_saved();
-
-    // 设置 System V ABI 参数：RDI=vm*, RSI=guest_addr, EDX=size
-    mov_r64(X86::RDI, X86::RBP);
-    // RAX 里的 guest addr 已经被 spill_caller_saved 的 push 指令破坏了？
-    // 不会：RAX 是 scratch，不在 caller-saved 列表中，push 不影响它
-    mov_r64(X86::RSI, X86::RAX);
-    emit8(0xBA); emit32((uint32_t)access_size);              // mov edx, size
-    call_helper(is_write ? helpers_->mmu_w : helpers_->mmu);
-
-    restore_caller_saved();
-
-    // Test for null (memory violation)
-    test_rax_rax();
-    ctx.abort_jumps.push_back(size());
-    emit8(0x0F); emit8(0x84); emit32(0);                     // JZ .vm_exit
-
-    // .done: RAX = host pointer
+    // .done: fall-through directly into load/store; cold stub jumps back here.
     ctx.done_offset = size();
     return ctx;
 }
 
 void X86Emitter::finish_mem_access(MemAccessContext& ctx,
                                      std::vector<AbortPatchInfo>& abort_patches, int bpf_index) {
-    for (size_t off : ctx.miss_jumps) {
-        patch_branch_cond(off, ctx.slow_start);
+    (void)abort_patches;
+    cold_mem_stubs_.push_back({std::move(ctx.miss_jumps), ctx.done_offset,
+                               ctx.access_size, ctx.is_write, bpf_index});
+}
+
+size_t X86Emitter::emit_r10_overlap_jb(uint8_t addr_x86, int32_t span,
+                                       uint8_t tmp_a, uint8_t tmp_b) {
+    // Two non-wrapping ranges [A0, A0 + span) and [F0, F0 + S) overlap iff
+    // (uint64_t)(A0 - (F0 - (span - 1))) < (uint64_t)(S + span - 1).
+    lea_reg_base_disp(tmp_a, X86::R15, hoist_r10_min_off_ - (span - 1));
+    if (tmp_b != addr_x86) mov_r64(tmp_b, addr_x86);
+    alu_rr(0x29, tmp_b, tmp_a, true);
+    alu_ri(7, tmp_b, hoist_r10_span_ + span - 1, true);
+    size_t jb_off = size();
+    jcc_rel32(0x82);                                         // JB .overlap
+    return jb_off;
+}
+
+std::vector<size_t> X86Emitter::emit_refresh_hoisted_r10() {
+    auto misses = emit_stack_fast_check(hoist_r10_min_off_, hoist_r10_span_);
+    store_slot(0, X86::RAX);
+    return misses;
+}
+
+void X86Emitter::emit_flush_xmm_spills() {
+    int nw = 0;
+    for (const auto& s : xmm_spills_) {
+        if (s.has_write) nw++;
     }
-    patch_branch_uncond(ctx.done_jmp, ctx.done_offset);
-    // Record abort jumps for later patching to .vm_exit
-    for (size_t off : ctx.abort_jumps) {
-        abort_patches.push_back({off, bpf_index});
+    if (nw == 0) return;
+
+    // Validate r10 host_base before writing so multithreaded fork() CoW cannot be
+    // bypassed via a stale pre-CoW slot 0. On miss (CoW / pthread / split stack),
+    // resolve CoW via helpers_->mmu_w while preserving r0..r5, R11, and writable XMMs.
+    auto slow_jaes = emit_refresh_hoisted_r10();
+    size_t fast_jmp = size();
+    jmp_rel32();
+
+    size_t slow_start = size();
+    for (size_t off : slow_jaes) patch_branch_cond(off, slow_start);
+
+    spill_caller_saved();                                    // 48B (16B aligned)
+    push_reg(X86::R11);                                      // +8B (8 mod 16)
+    int alloc = ((nw * 8 + 8 + 15) & ~15) - 8;               // 8 mod 16 -> 16B aligned
+    emit8(0x48); emit8(0x83); emit8(0xEC); emit8((uint8_t)alloc);
+    int idx = 0;
+    for (const auto& s : xmm_spills_) {
+        if (!s.has_write) continue;
+        sse_movq_r64_xmm(X86::RAX, s.xmm);
+        emit_rsp_mem_op(0x89, X86::RAX, idx * 8);
+        idx++;
+    }
+    mov_r64(X86::RDI, X86::RBP);
+    lea_reg_base_disp(X86::RSI, X86::R15, hoist_r10_min_off_);
+    emit8(0xBA); emit32((uint32_t)hoist_r10_span_);          // mov edx, span
+    call_helper(helpers_->mmu_w);
+    mov_r64(X86::RCX, X86::RAX);                             // preserve host ptr in RCX
+    idx = 0;
+    for (const auto& s : xmm_spills_) {
+        if (!s.has_write) continue;
+        emit_rsp_mem_op(0x8B, X86::RAX, idx * 8);
+        sse_movq_xmm_r64(s.xmm, X86::RAX);
+        idx++;
+    }
+    emit8(0x48); emit8(0x83); emit8(0xC4); emit8((uint8_t)alloc);
+    pop_reg(X86::R11);
+    restore_caller_saved();
+    mov_r64(X86::RAX, X86::RCX);
+    test_rax_rax();
+    size_t done_jz = size();
+    jcc_rel32(0x84);                                         // JZ .done
+    if (hoist_r10_min_off_ != 0) {
+        alu_ri(5, X86::RAX, hoist_r10_min_off_, true);
+    }
+    store_slot(0, X86::RAX);
+
+    patch_branch_uncond(fast_jmp, size());
+
+    for (const auto& s : xmm_spills_) {
+        if (!s.has_write) continue;
+        if (s.is_dw) {
+            sse_movq_r64_xmm(X86::RCX, s.xmm);
+            emit_stx_at_rax(BPF_DW, X86::RCX, (int32_t)s.off);
+        } else {
+            sse_movd_r32_xmm(X86::RCX, s.xmm);
+            emit_stx_at_rax(BPF_W, X86::RCX, (int32_t)s.off);
+        }
+    }
+    patch_branch_cond(done_jz, size());
+}
+
+void X86Emitter::emit_reload_xmm_spills() {
+    if (xmm_spills_.empty()) return;
+    load_slot(X86::RAX, 0);
+    for (const auto& s : xmm_spills_) {
+        if (s.is_dw) {
+            emit_ldx_at_rax(BPF_MEM, BPF_DW, X86::RCX, (int32_t)s.off);
+            sse_movq_xmm_r64(s.xmm, X86::RCX);
+        } else {
+            emit_ldx_at_rax(BPF_MEM, BPF_W, X86::RCX, (int32_t)s.off);
+            sse_movd_xmm_r32(s.xmm, X86::RCX);
+        }
+    }
+}
+
+void X86Emitter::emit_invalidate_seg_caches() {
+    if (seg_caches_.empty()) return;
+    mov_r_imm(X86::RAX, 0, false);
+    for (int c = 0; c < (int)seg_caches_.size(); c++) {
+        emit_rsp_mem_op(0x89, X86::RAX, seg_lim_off(c));
+    }
+}
+
+void X86Emitter::emit_entry_seg_prefetches() {
+    if (seg_caches_.empty()) return;
+    int32_t tlb_off = (int32_t)off_tlb_;
+    constexpr int32_t off_gb    = (int32_t)offsetof(TlbEntry, guest_base);
+    constexpr int32_t off_delta = (int32_t)offsetof(TlbEntry, host_delta);
+
+    bool zeroed_r11 = false;
+    for (int c = 0; c < (int)seg_caches_.size(); c++) {
+        if (!seg_caches_[c].prefetch_at_entry) {
+            if (!zeroed_r11) {
+                mov_r_imm(X86::R11, 0, false);
+                zeroed_r11 = true;
+            }
+            emit_rsp_mem_op(0x89, X86::R11, seg_lim_off(c));
+            continue;
+        }
+        const auto& sc = seg_caches_[c];
+        uint8_t base_x86 = BPF_REG_MAP[sc.base_reg];
+        int32_t off_lim = sc.has_write ? (int32_t)offsetof(TlbEntry, limit_w)
+                                       : (int32_t)offsetof(TlbEntry, limit_r);
+        // Branchless, non-faulting speculative TLB prefetch for entry arg pointer.
+        lea_reg_base_disp(X86::RCX, base_x86, sc.min_off);
+        emit_tlb_index_r11(X86::RCX);
+
+        sib_op_rax(0x8B, tlb_off + off_gb);
+        emit_rsp_mem_op(0x89, X86::RAX, seg_gb_off(c));
+        alu_rr(0x29, X86::RCX, X86::RAX, true);
+
+        sib_op_rax(0x8B, tlb_off + off_delta);
+        emit_rsp_mem_op(0x89, X86::RAX, seg_delta_off(c));
+
+        sib_op_rax(0x8B, tlb_off + off_lim);
+        if (r10_private_spills_) {
+            // Do not prefetch a segment containing F0 = R15 + hoist_r10_min_off_;
+            // zero RAX so iteration 0 enters cold_coalesce_stubs_.
+            lea_reg_base_disp(X86::R11, X86::R15, hoist_r10_min_off_);
+            emit_rsp_mem_op(0x2B, X86::R11, seg_gb_off(c));
+            alu_rr(0x29, X86::R11, X86::RAX, true);
+            size_t z1 = size(); jcc_rel32(0x82);             // JC .zero_lim
+            alu_ri(7, X86::R11, 7, true);
+            size_t z2 = size(); jcc_rel32(0x82);             // JB .zero_lim
+            size_t ok_jmp = size(); jmp_rel32();
+            size_t zstart = size();
+            patch_branch_cond(z1, zstart);
+            patch_branch_cond(z2, zstart);
+            mov_r_imm(X86::RAX, 0, false);
+            patch_branch_uncond(ok_jmp, size());
+        }
+        mov_r_imm(X86::R11, 0, false);                       // zero for cmov
+        zeroed_r11 = true;
+        if (sc.span > 8) {
+            alu_ri(5, X86::RAX, sc.span - 8, true);
+            emit8(0x49); emit8(0x0F); emit8(0x42); emit8(0xC3); // cmovc rax, r11
+        }
+        alu_rr(0x39, X86::RCX, X86::RAX, true);
+        emit8(0x49); emit8(0x0F); emit8(0x43); emit8(0xC3);     // cmovae rax, r11
+        emit_rsp_mem_op(0x89, X86::RAX, seg_lim_off(c));
+    }
+}
+
+void X86Emitter::emit_coalesce_check(const CoalescePlanEntry& entry) {
+    invalidate_flags();
+    umulh_valid_ = false;
+    uint8_t base_x86 = BPF_REG_MAP[entry.base_reg];
+    std::vector<size_t> miss_jumps;
+
+    if (entry.base_reg == 10) {
+        miss_jumps = emit_stack_fast_check(entry.min_off, entry.span);
+        store_slot(entry.host_slot, X86::RAX);
+        if (entry.guest_slot >= 0) {
+            store_slot(entry.guest_slot, base_x86);
+        }
+    } else if (entry.seg_cache_idx >= 0) {
+        int c = entry.seg_cache_idx;
+        lea_reg_base_disp(X86::RCX, base_x86, entry.min_off);
+        emit_rsp_mem_op(0x2B, X86::RCX, seg_gb_off(c));
+        emit_rsp_mem_op(0x3B, X86::RCX, seg_lim_off(c));
+        miss_jumps.push_back(size());
+        jcc_rel32(0x83);                                     // JAE .cold_seg_reload
+        mov_r64(X86::RAX, base_x86);
+        emit_rsp_mem_op(0x03, X86::RAX, seg_delta_off(c));
+        store_slot(entry.host_slot, X86::RAX);
+        if (entry.guest_slot >= 0) {
+            store_slot(entry.guest_slot, base_x86);
+        }
+    } else {
+        r11_cached_slot_ = -1;
+        int32_t tlb_off = (int32_t)off_tlb_;
+
+        if (entry.min_off == 0) {
+            mov_r64(X86::R11, base_x86);
+            mov_r64(X86::RCX, base_x86);
+        } else {
+            lea_rax_base_disp(base_x86, entry.min_off);
+            mov_r64(X86::R11, X86::RAX);
+            mov_r64(X86::RCX, X86::RAX);
+        }
+        if (r10_private_spills_) {
+            size_t ov_jb = emit_r10_overlap_jb(X86::RCX, entry.span, X86::RAX, X86::R11);
+            cold_guard_stubs_.push_back({ov_jb, entry.insn_gpa});
+            mov_r64(X86::R11, X86::RCX);
+        }
+        emit_tlb_index_r11(X86::R11);
+
+        constexpr int32_t off_gb    = (int32_t)offsetof(TlbEntry, guest_base);
+        int32_t           off_lim   = entry.has_write ? (int32_t)offsetof(TlbEntry, limit_w)
+                                                      : (int32_t)offsetof(TlbEntry, limit_r);
+        constexpr int32_t off_delta = (int32_t)offsetof(TlbEntry, host_delta);
+
+        sib_op_reg(0x2B, X86::RCX, tlb_off + off_gb);
+        sib_op_reg(0x3B, X86::RCX, tlb_off + off_lim);
+        miss_jumps.push_back(size());
+        jcc_rel32(0x83);                                     // JAE .cold_coalesce
+
+        if (entry.span > 8) {
+            alu_ri(0, X86::RCX, entry.span - 8, true);
+            sib_op_reg(0x3B, X86::RCX, tlb_off + off_lim);
+            miss_jumps.push_back(size());
+            jcc_rel32(0x83);                                 // JAE .cold_coalesce
+        }
+
+        mov_r64(X86::RAX, base_x86);
+        sib_op_rax(0x03, tlb_off + off_delta);
+        store_slot(entry.host_slot, X86::RAX);
+        if (entry.guest_slot >= 0) {
+            store_slot(entry.guest_slot, base_x86);
+        }
+    }
+
+    rax_cached_slot_ = entry.host_slot;
+    int8_t restore_r11 = (int8_t)r11_cached_slot_;
+    if (entry.host_slot == 1 && !r11_holds_mul_hi_) {
+        mov_r64(X86::R11, X86::RAX);
+        r11_cached_slot_ = 1;
+        restore_r11 = 1;
+    }
+    size_t resume_offset = size();
+    cold_coalesce_stubs_.push_back({std::move(miss_jumps), resume_offset,
+                                    entry.base_reg, entry.host_slot, entry.guest_slot,
+                                    entry.seg_cache_idx, restore_r11,
+                                    entry.min_off, entry.span, entry.has_write,
+                                    /*is_entry_r10_hoist=*/false, entry.insn_gpa});
+}
+
+void X86Emitter::emit_entry_hoists() {
+    reset_block_state();
+    emit_entry_seg_prefetches();
+    if (hoist_r10_) {
+        CoalescePlanEntry ce{};
+        ce.mode = 1;
+        ce.base_reg = 10;
+        ce.host_slot = 0;
+        ce.guest_slot = -1;
+        ce.seg_cache_idx = -1;
+        ce.has_write = hoist_r10_has_write_;
+        ce.min_off = hoist_r10_min_off_;
+        ce.span = hoist_r10_span_;
+        ce.insn_gpa = hoist_r10_entry_gpa_;
+        emit_coalesce_check(ce);
+        cold_coalesce_stubs_.back().is_entry_r10_hoist = true;
+        emit_reload_xmm_spills();
+        // Loop back-edges may jump straight to pc_offsets[0], so don't assume RAX stays cached.
+        rax_cached_slot_ = -1;
+    }
+}
+
+void X86Emitter::on_bpf_insn(int idx) {
+    cur_bpf_idx_ = idx;
+    if (eff_in_[idx] > 0) {
+        reset_block_state();
+    }
+}
+
+void X86Emitter::emit_cold_stubs(std::vector<AbortPatchInfo>& abort_patches) {
+    for (const auto& st : cold_mem_stubs_) {
+        size_t stub_start = size();
+        for (size_t off : st.miss_jumps) patch_branch_cond(off, stub_start);
+        if (!xmm_spills_.empty()) {
+            mov_r64(X86::R11, X86::RAX);
+            emit_flush_xmm_spills();
+            mov_r64(X86::RAX, X86::R11);
+        }
+        spill_caller_saved();
+        mov_r64(X86::RDI, X86::RBP);
+        mov_r64(X86::RSI, X86::RAX);
+        emit8(0xBA); emit32((uint32_t)st.access_size);
+        call_helper(st.is_write ? helpers_->mmu_w : helpers_->mmu);
+        restore_caller_saved();
+
+        test_rax_rax();
+        if (hoist_r10_) {
+            std::vector<size_t> raw_deopts;
+            raw_deopts.push_back(size());
+            jcc_rel32(0x84);                                 // JZ .raw_deopt
+            mov_r64(X86::R11, X86::RAX);
+            for (size_t off : emit_refresh_hoisted_r10()) raw_deopts.push_back(off);
+            if (!xmm_spills_.empty()) emit_reload_xmm_spills();
+            mov_r64(X86::RAX, X86::R11);
+            size_t back_jmp = size(); jmp_rel32();
+            patch_branch_uncond(back_jmp, st.resume_offset);
+
+            size_t raw_deopt = size();
+            for (size_t off : raw_deopts) patch_branch_cond(off, raw_deopt);
+            mov_rax_imm64(entry_gpa_ + (uint64_t)st.bpf_index * sizeof(bpf_insn));
+            store_r64((int32_t)off_pc_, X86::RAX);
+            size_t dj = size(); jmp_rel32();
+            patch_branch_uncond(dj, raw_flush_and_exit_offset_);
+        } else {
+            abort_patches.push_back({size(), st.bpf_index});
+            jcc_rel32(0x84);                                 // JZ .flush_and_exit
+            size_t back_jmp = size(); jmp_rel32();
+            patch_branch_uncond(back_jmp, st.resume_offset);
+        }
+    }
+
+    for (const auto& st : cold_coalesce_stubs_) {
+        size_t stub_start = size();
+        for (size_t off : st.miss_jumps) patch_branch_cond(off, stub_start);
+        uint8_t base_x86 = BPF_REG_MAP[st.base_reg];
+        std::vector<size_t> slow_jumps;
+        std::vector<size_t> deopt_jumps;
+        if (st.seg_cache_idx >= 0) {
+            int c = st.seg_cache_idx;
+            int32_t tlb_off = (int32_t)off_tlb_;
+            constexpr int32_t off_gb    = (int32_t)offsetof(TlbEntry, guest_base);
+            int32_t           off_lim   = st.has_write ? (int32_t)offsetof(TlbEntry, limit_w)
+                                                       : (int32_t)offsetof(TlbEntry, limit_r);
+            constexpr int32_t off_delta = (int32_t)offsetof(TlbEntry, host_delta);
+
+            lea_reg_base_disp(X86::RCX, base_x86, st.min_off);
+            emit_tlb_index_r11(X86::RCX);
+
+            sib_op_reg(0x2B, X86::RCX, tlb_off + off_gb);
+            sib_op_rax(0x8B, tlb_off + off_lim);
+            if (st.span > 8) {
+                alu_ri(5, X86::RAX, st.span - 8, true);
+                slow_jumps.push_back(size());
+                jcc_rel32(0x82);                             // JC .slow_helper
+            }
+            alu_rr(0x39, X86::RCX, X86::RAX, true);
+            slow_jumps.push_back(size());
+            jcc_rel32(0x83);                                 // JAE .slow_helper
+
+            sib_op_reg(0x8B, X86::RCX, tlb_off + off_gb);
+            emit_rsp_mem_op(0x89, X86::RCX, seg_gb_off(c));
+            sib_op_reg(0x8B, X86::RCX, tlb_off + off_delta);
+            emit_rsp_mem_op(0x89, X86::RCX, seg_delta_off(c));
+
+            if (r10_private_spills_) {
+                // Never cache a segment containing F0 = R15 + hoist_r10_min_off_: verify
+                // non-overlap (deopting on alias) and leave seg_lim = 0 so stack pointers
+                // stay safely checked without complex sub-range clamping.
+                int32_t size_bias = (st.span > 8) ? (st.span - 1) : 7;
+                lea_reg_base_disp(X86::R11, X86::R15, hoist_r10_min_off_);
+                emit_rsp_mem_op(0x2B, X86::R11, seg_gb_off(c));
+                alu_rr(0x29, X86::R11, X86::RAX, true);
+                size_t same1 = size(); jcc_rel32(0x82);      // JC .same_seg
+                alu_ri(7, X86::R11, size_bias, true);
+                size_t same2 = size(); jcc_rel32(0x82);      // JB .same_seg
+
+                emit_rsp_mem_op(0x89, X86::RAX, seg_lim_off(c));
+                size_t diff_jmp = size(); jmp_rel32();
+
+                size_t same_start = size();
+                patch_branch_cond(same1, same_start);
+                patch_branch_cond(same2, same_start);
+                lea_reg_base_disp(X86::R11, base_x86, st.min_off);
+                deopt_jumps.push_back(emit_r10_overlap_jb(X86::R11, st.span, X86::RCX, X86::R11));
+                mov_r_imm(X86::RAX, 0, false);
+                emit_rsp_mem_op(0x89, X86::RAX, seg_lim_off(c));
+                emit_rsp_mem_op(0x8B, X86::RCX, seg_delta_off(c));
+
+                patch_branch_uncond(diff_jmp, size());
+            } else {
+                emit_rsp_mem_op(0x89, X86::RAX, seg_lim_off(c));
+            }
+
+            mov_r64(X86::RAX, base_x86);
+            alu_rr(0x01, X86::RAX, X86::RCX, true);
+            store_slot(st.host_slot, X86::RAX);
+            if (st.guest_slot >= 0) store_slot(st.guest_slot, base_x86);
+            if (st.restore_r11_slot >= 0) {
+                if (st.restore_r11_slot == (int)st.host_slot) mov_r64(X86::R11, X86::RAX);
+                else load_slot(X86::R11, st.restore_r11_slot);
+            }
+            size_t hit_jmp = size(); jmp_rel32();
+            patch_branch_uncond(hit_jmp, st.resume_offset);
+
+            size_t slow_start = size();
+            for (size_t off : slow_jumps) patch_branch_cond(off, slow_start);
+        }
+
+        if (r10_private_spills_ && !st.is_entry_r10_hoist) {
+            lea_rax_base_disp(base_x86, st.min_off);
+            deopt_jumps.push_back(emit_r10_overlap_jb(X86::RAX, st.span, X86::RCX, X86::R11));
+        }
+        if (!st.is_entry_r10_hoist && !xmm_spills_.empty()) {
+            emit_flush_xmm_spills();
+        }
+        lea_rax_base_disp(base_x86, st.min_off);
+        spill_caller_saved();
+        mov_r64(X86::RDI, X86::RBP);
+        mov_r64(X86::RSI, X86::RAX);
+        emit8(0xBA); emit32((uint32_t)st.span);
+        call_helper((st.has_write || st.is_entry_r10_hoist) ? helpers_->mmu_w : helpers_->mmu_stable);
+        restore_caller_saved();
+
+        std::vector<size_t> raw_deopt_jumps;
+        test_rax_rax();
+        raw_deopt_jumps.push_back(size());
+        jcc_rel32(0x84);                                     // JZ .raw_deopt
+
+        if (!st.is_entry_r10_hoist && hoist_r10_) {
+            mov_r64(X86::R11, X86::RAX);
+            for (size_t off : emit_refresh_hoisted_r10()) raw_deopt_jumps.push_back(off);
+            if (!xmm_spills_.empty()) emit_reload_xmm_spills();
+            mov_r64(X86::RAX, X86::R11);
+        }
+
+        if (st.min_off != 0) alu_ri(5, X86::RAX, st.min_off, true);
+        store_slot(st.host_slot, X86::RAX);
+        if (st.guest_slot >= 0) store_slot(st.guest_slot, base_x86);
+        if (st.restore_r11_slot >= 0) {
+            if (st.restore_r11_slot == (int)st.host_slot) mov_r64(X86::R11, X86::RAX);
+            else load_slot(X86::R11, st.restore_r11_slot);
+        }
+        size_t back_jmp = size(); jmp_rel32();
+        patch_branch_uncond(back_jmp, st.resume_offset);
+
+        // .deopt (pre-helper overlap checks): flush dirty XMM spills + regs and exit at first_gpa.
+        if (!deopt_jumps.empty()) {
+            size_t deopt_target = size();
+            for (size_t dj : deopt_jumps) patch_branch_cond(dj, deopt_target);
+            mov_rax_imm64(st.first_gpa);
+            store_r64((int32_t)off_pc_, X86::RAX);
+            size_t deopt_jmp = size(); jmp_rel32();
+            patch_branch_uncond(deopt_jmp, flush_and_exit_offset_);
+        }
+
+        // .raw_deopt (post-helper failure or r10 refresh miss): XMM spills already flushed before call.
+        size_t raw_deopt_target = size();
+        for (size_t dj : raw_deopt_jumps) patch_branch_cond(dj, raw_deopt_target);
+        mov_rax_imm64(st.first_gpa);
+        store_r64((int32_t)off_pc_, X86::RAX);
+        size_t raw_deopt_jmp = size(); jmp_rel32();
+        patch_branch_uncond(raw_deopt_jmp, raw_flush_and_exit_offset_);
+    }
+
+    for (const auto& g : cold_guard_stubs_) {
+        patch_branch_cond(g.fail_jne, size());
+        mov_rax_imm64(g.insn_gpa);
+        store_r64((int32_t)off_pc_, X86::RAX);
+        size_t deopt_jmp = size(); jmp_rel32();
+        patch_branch_uncond(deopt_jmp, flush_and_exit_offset_);
+    }
+
+    for (const auto& cc : cold_cont_stubs_) {
+        size_t stub_start = size();
+        patch_branch_cond(cc.mismatch_jne, stub_start);
+        patch_branch_cond(cc.flags_jnz, stub_start);
+        emit8(0x4D); emit8(0x85); emit8(0xDB);               // test r11, r11
+        size_t jz_exit = size(); jcc_rel32(0x84);            // JZ vm_exit_offset
+        patch_branch_cond(jz_exit, vm_exit_offset);
+        store_r64((int32_t)off_pc_, X86::R11);
+        mov_r64(X86::R15, X86::RCX);
+        size_t fl_jmp = size(); jmp_rel32();
+        patch_branch_uncond(fl_jmp, flush_and_exit_offset_);
+    }
+
+    for (const auto& sp : cold_safepoint_stubs_) {
+        size_t stub_start = size();
+        patch_branch_cond(sp.flags_jnz, stub_start);
+
+        flush_to_vm();
+        emit_flush_xmm_spills();
+        mov_rax_imm64(sp.insn_gpa);
+        store_r64((int32_t)off_pc_, X86::RAX);
+        mov_r64(X86::RDI, X86::RBP);
+        call_helper(helpers_->safepoint);
+        test_eax_eax();
+        size_t sp_jne = size(); jcc_rel32(0x85);             // JNE .vm_exit
+        patch_branch_cond(sp_jne, vm_exit_offset);
+        reload_caller_saved();
+
+        emit_invalidate_seg_caches();
+
+        if (hoist_r10_) {
+            auto sp_misses = emit_refresh_hoisted_r10();
+            emit_reload_xmm_spills();
+            size_t back_jmp = size(); jmp_rel32();
+            patch_branch_uncond(back_jmp, sp.resume_offset);
+
+            size_t sp_deopt = size();
+            for (size_t off : sp_misses) patch_branch_cond(off, sp_deopt);
+            mov_rax_imm64(sp.insn_gpa);
+            store_r64((int32_t)off_pc_, X86::RAX);
+            size_t dj = size(); jmp_rel32();
+            patch_branch_uncond(dj, raw_flush_and_exit_offset_);
+        } else {
+            size_t back_jmp = size(); jmp_rel32();
+            patch_branch_uncond(back_jmp, sp.resume_offset);
+        }
+    }
+}
+
+void X86Emitter::prepare_coalescing(const bpf_insn* entry_pc, uint64_t entry_gpa, int num_insns,
+                                    const std::vector<bool>& reachable,
+                                    const std::vector<uint32_t>& branch_in_count) {
+    coalesce_plan_.assign(num_insns, CoalescePlanEntry{});
+    eff_in_ = branch_in_count;
+    orig_in_ = branch_in_count;
+    mul_plan_.assign(num_insns, 0);
+    frame_bytes_ = kBaseFrameBytes;
+    hoist_r10_ = false;
+    r10_private_spills_ = false;
+    entry_gpa_ = entry_gpa;
+
+    auto is_orig_target = [&](int idx) -> bool {
+        return branch_in_count[idx] > 0;
+    };
+
+    // Detect instructions inside any in-span call-free loop (back-edge tgt <= i with no calls in [tgt, i]).
+    std::vector<int> call_prefix(num_insns + 1, 0);
+    for (int i = 0; i < num_insns; i++) {
+        int has_call = 0;
+        if (reachable[i]) {
+            const bpf_insn& insn = entry_pc[i];
+            uint8_t cls = insn.code & 0x07;
+            if (cls == BPF_LD && (insn.code & 0xe0) == BPF_IMM && (insn.code & 0x18) == BPF_DW) {
+                call_prefix[i + 1] = call_prefix[i];
+                if (i + 1 < num_insns) {
+                    call_prefix[i + 2] = call_prefix[i];
+                    i++;
+                }
+                continue;
+            }
+            if (cls == BPF_JMP && (insn.code & 0xf0) == BPF_CALL) {
+                bool is_x = (insn.code & 0x08) == BPF_X;
+                if (is_x || insn.src_reg != 2 || !is_inline_softfp((uint32_t)insn.imm)) {
+                    has_call = 1;
+                }
+            }
+        }
+        call_prefix[i + 1] = call_prefix[i] + has_call;
+    }
+
+    bool has_out_of_span_jmp = false;
+    std::vector<int> loop_diff(num_insns + 1, 0);
+    for (int i = 0; i < num_insns; i++) {
+        if (!reachable[i]) continue;
+        const bpf_insn& insn = entry_pc[i];
+        uint8_t cls = insn.code & 0x07;
+        uint8_t op  = insn.code & 0xf0;
+        if (cls == BPF_LD && (insn.code & 0xe0) == BPF_IMM && (insn.code & 0x18) == BPF_DW) {
+            i++;
+            continue;
+        }
+        bool has_tgt = false;
+        int64_t tgt = -1;
+        if (cls == BPF_JMP && (op == BPF_JA || (op != BPF_CALL && op != BPF_EXIT))) {
+            has_tgt = true;
+            tgt = (int64_t)i + 1 + insn.off;
+        } else if (cls == BPF_JMP32) {
+            has_tgt = true;
+            tgt = (int64_t)i + 1 + ((op == BPF_JA) ? (int64_t)insn.imm : (int64_t)insn.off);
+        }
+        if (has_tgt && (tgt < 0 || tgt >= num_insns)) {
+            has_out_of_span_jmp = true;
+        }
+        if (has_tgt && tgt >= 0 && tgt <= i && (call_prefix[i + 1] - call_prefix[(size_t)tgt]) == 0) {
+            loop_diff[(size_t)tgt]++;
+            loop_diff[i + 1]--;
+        }
+    }
+    std::vector<uint8_t> in_loop(num_insns, 0);
+    int loop_depth = 0;
+    for (int i = 0; i < num_insns; i++) {
+        loop_depth += loop_diff[i];
+        in_loop[i] = loop_depth > 0 ? 1 : 0;
+    }
+
+    // Leaf r10 stack host_base hoisting and r10 escape analysis.
+    bool is_leaf = true;
+    bool r10_escapes = false;
+    bool r10_all_local = true;
+    int r10_count = 0;
+    int32_t r10_min_off = 0, r10_max_end = 0;
+    bool r10_has_write = false;
+    for (int i = 0; i < num_insns; i++) {
+        if (!reachable[i]) continue;
+        const bpf_insn& insn = entry_pc[i];
+        uint8_t cls = insn.code & 0x07;
+        if (cls == BPF_LD && (insn.code & 0xe0) == BPF_IMM && (insn.code & 0x18) == BPF_DW) {
+            i++;
+            continue;
+        }
+        if ((cls == BPF_ALU || cls == BPF_ALU64) && (insn.code & 0x08) == BPF_X && insn.src_reg == 10) {
+            r10_escapes = true;
+        }
+        if (cls == BPF_STX && insn.src_reg == 10) {
+            r10_escapes = true;
+        }
+        if (cls == BPF_JMP && (insn.code & 0xf0) == BPF_CALL) {
+            bool is_x = (insn.code & 0x08) == BPF_X;
+            if (is_x || insn.src_reg != 2 || !is_inline_softfp((uint32_t)insn.imm)) {
+                is_leaf = false;
+            }
+        } else if (cls == BPF_LDX || cls == BPF_ST || cls == BPF_STX) {
+            uint8_t mode = insn.code & 0xe0;
+            uint8_t szf  = insn.code & 0x18;
+            if (mode == BPF_MEM || (cls == BPF_LDX && mode == BPF_MEMSX)) {
+                uint8_t base = (cls == BPF_LDX) ? insn.src_reg : insn.dst_reg;
+                if (base == 10) {
+                    int sz = (szf == BPF_DW) ? 8 : (szf == BPF_W) ? 4 : (szf == BPF_H) ? 2 : 1;
+                    int32_t lo = (int32_t)insn.off;
+                    int32_t hi = lo + sz;
+                    if (lo < -4096 || hi > 0) r10_all_local = false;
+                    if (r10_count == 0) { r10_min_off = lo; r10_max_end = hi; }
+                    else { if (lo < r10_min_off) r10_min_off = lo; if (hi > r10_max_end) r10_max_end = hi; }
+                    if (cls != BPF_LDX) r10_has_write = true;
+                    r10_count++;
+                }
+            } else if (cls == BPF_STX && mode == BPF_ATOMIC && insn.dst_reg == 10) {
+                r10_all_local = false;
+            }
+        }
+    }
+    if (is_leaf && r10_all_local && r10_count >= 2 && (r10_max_end - r10_min_off) <= 4096) {
+        hoist_r10_ = true;
+        hoist_r10_min_off_ = r10_min_off;
+        hoist_r10_span_ = r10_max_end - r10_min_off;
+        hoist_r10_has_write_ = r10_has_write;
+        hoist_r10_entry_gpa_ = entry_gpa;
+    }
+    bool r10_private_spills = hoist_r10_ && !r10_escapes && !has_out_of_span_jmp;
+    r10_private_spills_ = r10_private_spills;
+
+    // XMM spill promotion: promote uniform non-overlapping private [r10+off] slots to xmm4..xmm15.
+    if (r10_private_spills) {
+        struct SlotCand {
+            int16_t off;
+            int sz;
+            int count;
+            bool is_dw;
+            bool has_write;
+            bool bad;
+        };
+        std::vector<SlotCand> scands;
+        for (int i = 0; i < num_insns; i++) {
+            if (!reachable[i]) continue;
+            const bpf_insn& insn = entry_pc[i];
+            uint8_t cls = insn.code & 0x07;
+            if (cls == BPF_LD && (insn.code & 0xe0) == BPF_IMM && (insn.code & 0x18) == BPF_DW) {
+                i++;
+                continue;
+            }
+            if (cls != BPF_LDX && cls != BPF_ST && cls != BPF_STX) continue;
+            uint8_t base = (cls == BPF_LDX) ? insn.src_reg : insn.dst_reg;
+            if (base != 10) continue;
+            uint8_t mode = insn.code & 0xe0;
+            uint8_t szf  = insn.code & 0x18;
+            int sz = (szf == BPF_DW) ? 8 : (szf == BPF_W) ? 4 : (szf == BPF_H) ? 2 : 1;
+            bool ok = (cls == BPF_LDX || cls == BPF_STX) && mode == BPF_MEM &&
+                      (szf == BPF_DW || szf == BPF_W) && insn.off < 0;
+            SlotCand* found = nullptr;
+            for (auto& c : scands) {
+                if (c.off == insn.off) { found = &c; break; }
+            }
+            if (!found) {
+                scands.push_back({insn.off, sz, 1, szf == BPF_DW, cls != BPF_LDX, !ok});
+            } else {
+                found->count++;
+                if (cls != BPF_LDX) found->has_write = true;
+                if (!ok || found->sz != sz) found->bad = true;
+                if (sz > found->sz) found->sz = sz;
+            }
+        }
+        // Reject any pair of overlapping slots.
+        for (size_t a = 0; a < scands.size(); a++) {
+            for (size_t b = a + 1; b < scands.size(); b++) {
+                int32_t a0 = scands[a].off, a1 = a0 + scands[a].sz;
+                int32_t b0 = scands[b].off, b1 = b0 + scands[b].sz;
+                if (a0 < b1 && b0 < a1) {
+                    scands[a].bad = true;
+                    scands[b].bad = true;
+                }
+            }
+        }
+        std::vector<SlotCand> good;
+        for (const auto& c : scands) {
+            if (!c.bad && c.count >= 2) good.push_back(c);
+        }
+        std::sort(good.begin(), good.end(),
+                  [](const SlotCand& a, const SlotCand& b) { return a.count > b.count; });
+        if (good.size() > 12) good.resize(12);
+        for (size_t k = 0; k < good.size(); k++) {
+            xmm_spills_.push_back({good[k].off, (uint8_t)(4 + k), good[k].is_dw, good[k].has_write});
+        }
+    }
+
+    // Intra-block value-numbered base-register coalescing (across mov + [r10+off] spills).
+    struct VidAccess {
+        int idx;
+        uint8_t base_reg;
+        bool needs_guard;
+    };
+    struct VidGroup {
+        int count = 0;
+        int32_t min_off = 0;
+        int32_t max_end = 0;
+        bool has_write = false;
+        bool is_r10 = false;
+        bool has_spill_access = false;
+        std::vector<VidAccess> accesses;
+    };
+
+    std::vector<VidGroup> groups;
+    int reg_vid[11];
+    bool reg_from_spill[11];
+    bool reg_guarded[11];
+    // Track local 8-byte stack spill slots [r10 + off] -> vid within the current block.
+    std::vector<std::pair<int16_t, int>> stack_vids;
+
+    auto new_vid = [&](bool is_r10 = false) -> int {
+        int id = (int)groups.size();
+        groups.push_back(VidGroup{});
+        groups.back().is_r10 = is_r10;
+        return id;
+    };
+    auto reset_block_vids = [&]() {
+        groups.clear();
+        stack_vids.clear();
+        for (int r = 0; r < 11; r++) {
+            reg_vid[r] = new_vid(r == 10);
+            reg_from_spill[r] = false;
+            reg_guarded[r] = false;
+        }
+    };
+    auto set_fresh_reg = [&](int r) {
+        if (r < 0 || r >= 10) return;
+        reg_vid[r] = new_vid(false);
+        reg_from_spill[r] = false;
+        reg_guarded[r] = false;
+    };
+    auto invalidate_stack_range = [&](int16_t off, int sz) {
+        int32_t lo = (int32_t)off, hi = lo + sz;
+        for (size_t k = 0; k < stack_vids.size(); ) {
+            int32_t slo = (int32_t)stack_vids[k].first;
+            int32_t shi = slo + 8;
+            if (lo < shi && slo < hi) {
+                stack_vids[k] = stack_vids.back();
+                stack_vids.pop_back();
+            } else {
+                k++;
+            }
+        }
+    };
+    auto find_stack_vid = [&](int16_t off) -> int {
+        for (auto& kv : stack_vids) {
+            if (kv.first == off) return kv.second;
+        }
+        return -1;
+    };
+
+    struct PendingMul {
+        int idx = -1;
+        int vid_a = -1;
+        int vid_b = -1;
+    };
+    PendingMul pending_mul;
+    std::vector<std::pair<int, int>> mul_umulh_cands;
+
+    auto flush_block = [&]() {
+        pending_mul.idx = -1;
+        // Assign slot 0 to r10 (if not hoisted) and slots 1..6 to the top 6 non-r10 groups
+        // (including single-access pointers inside call-free loops when a seg_cache slot is free).
+        std::vector<int> cands;
+        for (int id = 0; id < (int)groups.size(); id++) {
+            auto& g = groups[id];
+            if (g.count < 1) continue;
+            int32_t span = g.max_end - g.min_off;
+            if (span <= 0 || span > 4096) continue;
+            if (g.is_r10 && !g.has_spill_access) {
+                if (g.count < 2) continue;
+                int first_idx = g.accesses[0].idx;
+                coalesce_plan_[first_idx] = {1, 10, 0, -1, -1, g.has_write, g.min_off, span,
+                                             entry_gpa + (uint64_t)first_idx * sizeof(bpf_insn)};
+                for (size_t k = 1; k < g.accesses.size(); k++) {
+                    int idx = g.accesses[k].idx;
+                    coalesce_plan_[idx] = {2, 10, 0, -1, -1, false, 0, 0,
+                                           entry_gpa + (uint64_t)idx * sizeof(bpf_insn)};
+                }
+            } else if (g.count >= 2 || in_loop[g.accesses[0].idx]) {
+                cands.push_back(id);
+            }
+        }
+        if (cands.size() > 6) {
+            std::partial_sort(cands.begin(), cands.begin() + 6, cands.end(),
+                [&](int a, int b) { return groups[a].count > groups[b].count; });
+            cands.resize(6);
+        }
+        for (size_t s = 0; s < cands.size(); s++) {
+            auto& g = groups[cands[s]];
+            int first_idx = g.accesses[0].idx;
+            int8_t sc_idx = -1;
+            int32_t span = g.max_end - g.min_off;
+            uint8_t base_r = g.accesses[0].base_reg;
+            if (base_r != 10 && in_loop[first_idx] && (int)seg_caches_.size() < kMaxSegCaches) {
+                sc_idx = (int8_t)seg_caches_.size();
+                bool prefetch = false;
+                if (base_r >= 1 && base_r <= 5) {
+                    prefetch = true;
+                    for (int p = 0; p < first_idx; p++) {
+                        if (!reachable[p]) continue;
+                        const bpf_insn& pi = entry_pc[p];
+                        uint8_t pc = pi.code & 0x07;
+                        if (pc == BPF_LD && (pi.code & 0xe0) == BPF_IMM && (pi.code & 0x18) == BPF_DW) {
+                            if (pi.dst_reg == base_r) { prefetch = false; break; }
+                            p++;
+                            continue;
+                        }
+                        if ((pc == BPF_ALU || pc == BPF_ALU64 || pc == BPF_LDX) && pi.dst_reg == base_r) {
+                            prefetch = false; break;
+                        }
+                        if (pc == BPF_JMP && (pi.code & 0xf0) == BPF_CALL) {
+                            prefetch = false; break;
+                        }
+                    }
+                }
+                seg_caches_.push_back({base_r, g.min_off, span, g.has_write, prefetch});
+            }
+            if (g.count == 1 && sc_idx < 0) continue;
+            uint8_t hslot = (uint8_t)(s + 1);
+            bool any_guard = false;
+            for (size_t k = 1; k < g.accesses.size(); k++) {
+                if (g.accesses[k].needs_guard) { any_guard = true; break; }
+            }
+            int8_t gslot = any_guard ? (int8_t)(hslot + 6) : -1;
+            coalesce_plan_[first_idx] = {1, base_r, hslot, gslot, sc_idx,
+                                         g.has_write, g.min_off, span,
+                                         entry_gpa + (uint64_t)first_idx * sizeof(bpf_insn)};
+            for (size_t k = 1; k < g.accesses.size(); k++) {
+                auto& a = g.accesses[k];
+                uint8_t mode = a.needs_guard ? 3 : 2;
+                coalesce_plan_[a.idx] = {mode, a.base_reg, hslot,
+                                         a.needs_guard ? gslot : (int8_t)-1, -1, false, 0, 0,
+                                         entry_gpa + (uint64_t)a.idx * sizeof(bpf_insn)};
+            }
+        }
+        reset_block_vids();
+    };
+
+    auto record_mem = [&](int base_r, int16_t off, int sz, int idx, bool is_write) {
+        if (base_r < 0 || base_r > 10) return;
+        if (base_r == 10 && hoist_r10_) {
+            coalesce_plan_[idx] = {2, 10, 0, -1, -1, false, 0, 0,
+                                   entry_gpa + (uint64_t)idx * sizeof(bpf_insn)};
+            return;
+        }
+        int vid = reg_vid[base_r];
+        auto& g = groups[vid];
+        int32_t lo = (int32_t)off;
+        int32_t hi = lo + sz;
+        if (g.count == 0) {
+            g.min_off = lo;
+            g.max_end = hi;
+        } else {
+            if (lo < g.min_off) g.min_off = lo;
+            if (hi > g.max_end) g.max_end = hi;
+        }
+        if (is_write) g.has_write = true;
+        if (reg_from_spill[base_r]) g.has_spill_access = true;
+        bool need_g = (g.count > 0 && (reg_from_spill[base_r] || g.has_spill_access) && !reg_guarded[base_r]);
+        if (g.count == 0 || need_g) {
+            reg_guarded[base_r] = true;
+        }
+        g.count++;
+        g.accesses.push_back({idx, (uint8_t)base_r, need_g});
+    };
+
+    reset_block_vids();
+
+    for (int i = 0; i < num_insns; i++) {
+        if (!reachable[i]) {
+            flush_block();
+            continue;
+        }
+        if (eff_in_[i] > 0) {
+            flush_block();
+        }
+        const bpf_insn& insn = entry_pc[i];
+
+        // Mirror peephole fusion so fused branchless selects do NOT break basic blocks.
+        if (i + 2 < num_insns && !is_orig_target(i + 1) && !is_orig_target(i + 2)) {
+            const bpf_insn& i1 = entry_pc[i + 1];
+            const bpf_insn& i2 = entry_pc[i + 2];
+            if (is_simple_mov(insn) && is_cond_jmp_skip1(i1) && is_simple_mov(i2) &&
+                insn.dst_reg == i2.dst_reg) {
+                uint8_t rd = insn.dst_reg;
+                bool jcc_is_x = (i1.code & 0x08) == BPF_X;
+                bool i2_reads_rd = ((i2.code & 0x08) == BPF_X && i2.src_reg == rd);
+                if (!i2_reads_rd && rd != i1.dst_reg && (!jcc_is_x || rd != i1.src_reg)) {
+                    if (i + 3 < num_insns && eff_in_[i + 3] > 0) eff_in_[i + 3]--;
+                    set_fresh_reg(rd);
+                    i += 2;
+                    continue;
+                }
+            }
+        }
+        if (i + 1 < num_insns && !is_orig_target(i + 1)) {
+            const bpf_insn& i1 = entry_pc[i + 1];
+            if (is_cond_jmp_skip1(insn) && is_simple_mov(i1)) {
+                if (i + 2 < num_insns && eff_in_[i + 2] > 0) eff_in_[i + 2]--;
+                set_fresh_reg(i1.dst_reg);
+                i += 1;
+                continue;
+            }
+        }
+
+        uint8_t cls = insn.code & 0x07;
+        switch (cls) {
+        case BPF_ALU64:
+            if (insn.dst_reg < 10) {
+                if (insn.code == (BPF_ALU64 | BPF_MOV | BPF_X) && insn.off == 0) {
+                    reg_vid[insn.dst_reg] = reg_vid[insn.src_reg];
+                    reg_from_spill[insn.dst_reg] = reg_from_spill[insn.src_reg];
+                    reg_guarded[insn.dst_reg] = reg_guarded[insn.src_reg];
+                } else {
+                    if (insn.code == (BPF_ALU64 | BPF_MUL | BPF_X) && insn.src_reg < 10 &&
+                        (r10_private_spills || (!reg_from_spill[insn.dst_reg] && !reg_from_spill[insn.src_reg]))) {
+                        pending_mul = {i, reg_vid[insn.dst_reg], reg_vid[insn.src_reg]};
+                    }
+                    set_fresh_reg(insn.dst_reg);
+                }
+            }
+            break;
+        case BPF_ALU:
+            if (insn.dst_reg < 10) set_fresh_reg(insn.dst_reg);
+            break;
+        case BPF_LD:
+            if ((insn.code & 0xe0) == BPF_IMM && (insn.code & 0x18) == BPF_DW) {
+                if (insn.dst_reg < 10) set_fresh_reg(insn.dst_reg);
+                i++;
+            } else {
+                flush_block();
+            }
+            break;
+        case BPF_LDX: {
+            uint8_t mode = insn.code & 0xe0;
+            uint8_t szf  = insn.code & 0x18;
+            if ((mode == BPF_MEM || mode == BPF_MEMSX) && insn.dst_reg < 10) {
+                int sz = (szf == BPF_DW) ? 8 : (szf == BPF_W) ? 4 : (szf == BPF_H) ? 2 : 1;
+                record_mem(insn.src_reg, insn.off, sz, i, false);
+                if (insn.src_reg == 10 && mode == BPF_MEM && szf == BPF_DW && insn.off < 0) {
+                    int svid = find_stack_vid(insn.off);
+                    if (svid >= 0) {
+                        reg_vid[insn.dst_reg] = svid;
+                        reg_from_spill[insn.dst_reg] = !r10_private_spills;
+                        reg_guarded[insn.dst_reg] = false;
+                    } else {
+                        int nvid = new_vid(false);
+                        stack_vids.push_back({insn.off, nvid});
+                        reg_vid[insn.dst_reg] = nvid;
+                        reg_from_spill[insn.dst_reg] = false;
+                        reg_guarded[insn.dst_reg] = false;
+                    }
+                } else {
+                    set_fresh_reg(insn.dst_reg);
+                }
+            } else {
+                flush_block();
+            }
+            break;
+        }
+        case BPF_ST: {
+            uint8_t mode = insn.code & 0xe0;
+            uint8_t szf  = insn.code & 0x18;
+            if (mode == BPF_MEM) {
+                int sz = (szf == BPF_DW) ? 8 : (szf == BPF_W) ? 4 : (szf == BPF_H) ? 2 : 1;
+                record_mem(insn.dst_reg, insn.off, sz, i, true);
+                if (insn.dst_reg == 10) {
+                    invalidate_stack_range(insn.off, sz);
+                } else if (!r10_private_spills) {
+                    stack_vids.clear();
+                }
+            } else {
+                flush_block();
+            }
+            break;
+        }
+        case BPF_STX: {
+            uint8_t mode = insn.code & 0xe0;
+            uint8_t szf  = insn.code & 0x18;
+            if (mode == BPF_MEM) {
+                int sz = (szf == BPF_DW) ? 8 : (szf == BPF_W) ? 4 : (szf == BPF_H) ? 2 : 1;
+                record_mem(insn.dst_reg, insn.off, sz, i, true);
+                if (insn.dst_reg == 10) {
+                    invalidate_stack_range(insn.off, sz);
+                    if (szf == BPF_DW && insn.off < 0) {
+                        stack_vids.push_back({insn.off, reg_vid[insn.src_reg]});
+                    }
+                } else if (!r10_private_spills) {
+                    stack_vids.clear();
+                }
+            } else if (mode == BPF_ATOMIC) {
+                if (insn.dst_reg == 10) {
+                    int sz = (szf == BPF_DW) ? 8 : 4;
+                    invalidate_stack_range(insn.off, sz);
+                } else if (!r10_private_spills) {
+                    stack_vids.clear();
+                }
+                if (insn.imm == BPF_CMPXCHG) set_fresh_reg(0);
+                else if (insn.imm & BPF_FETCH) set_fresh_reg(insn.src_reg);
+            } else {
+                flush_block();
+            }
+            break;
+        }
+        case BPF_JMP: {
+            uint8_t op = insn.code & 0xf0;
+            bool is_x = (insn.code & 0x08) == BPF_X;
+            if (op == BPF_CALL && !is_x && insn.src_reg == 2 && is_inline_softfp((uint32_t)insn.imm)) {
+                if ((uint32_t)insn.imm == BPF_FP_UMULH && pending_mul.idx >= 0) {
+                    int v1 = reg_vid[1], v2 = reg_vid[2];
+                    if ((r10_private_spills || (!reg_from_spill[1] && !reg_from_spill[2])) &&
+                        ((v1 == pending_mul.vid_a && v2 == pending_mul.vid_b) ||
+                         (v1 == pending_mul.vid_b && v2 == pending_mul.vid_a))) {
+                        mul_umulh_cands.push_back({pending_mul.idx, i});
+                    }
+                    pending_mul.idx = -1;
+                }
+                set_fresh_reg(0);
+                if ((uint32_t)insn.imm == BPF_FP_UMULH) set_fresh_reg(5);
+            } else {
+                flush_block();
+            }
+            break;
+        }
+        default:
+            flush_block();
+            break;
+        }
+    }
+    flush_block();
+
+    // Compute 16-byte aligned host stack frame size (56 + frame_bytes_ must be 16-byte aligned).
+    if (!seg_caches_.empty()) {
+        int need = kSegCacheBaseOff + (int)seg_caches_.size() * 24;
+        frame_bytes_ = ((need + 8 + 15) & ~15) - 8;
+    }
+
+    // Validate mul -> UMULH pairs: ensure R11 is never clobbered between mul_idx and umulh_idx.
+    for (auto [m_idx, u_idx] : mul_umulh_cands) {
+        bool ok = true;
+        for (int k = m_idx + 1; k < u_idx; k++) {
+            if (eff_in_[k] > 0) { ok = false; break; }
+            const bpf_insn& ins = entry_pc[k];
+            uint8_t c = ins.code & 0x07;
+            uint8_t op = ins.code & 0xf0;
+            if (c == BPF_LD && (ins.code & 0xe0) == BPF_IMM && (ins.code & 0x18) == BPF_DW) {
+                k++;
+                continue;
+            }
+            if (c == BPF_ALU || c == BPF_ALU64) {
+                if (op == BPF_DIV || op == BPF_MOD) { ok = false; break; }
+                continue;
+            }
+            if (c == BPF_LDX || c == BPF_ST || c == BPF_STX) {
+                uint8_t mode = ins.code & 0xe0;
+                if ((mode == BPF_MEM || (c == BPF_LDX && mode == BPF_MEMSX)) &&
+                    (coalesce_plan_[k].mode == 2 || coalesce_plan_[k].mode == 3)) {
+                    continue;
+                }
+                ok = false;
+                break;
+            }
+            if (c == BPF_JMP || c == BPF_JMP32) {
+                // Allow only fused jcc +1 (skip1 followed by mov) or inline non-UMULH softfp calls.
+                if (is_cond_jmp_skip1(ins) && k + 1 < u_idx && is_simple_mov(entry_pc[k + 1])) continue;
+                if (c == BPF_JMP && op == BPF_CALL && (ins.code & 0x08) == BPF_K &&
+                    ins.src_reg == 2 && is_inline_softfp((uint32_t)ins.imm) &&
+                    (uint32_t)ins.imm != BPF_FP_UMULH) {
+                    continue;
+                }
+                ok = false;
+                break;
+            }
+            ok = false;
+            break;
+        }
+        if (ok) {
+            mul_plan_[m_idx] = 1;
+            mul_plan_[u_idx] = 2;
+        }
     }
 }
 
 // ---------------------------------------------------------------------------
-// ALU (unified for ALU64 and ALU32)
-//
-// 操作流程：load_bpf(dst->RAX), load_bpf(src->RCX), ALU, store_bpf(dst<-RAX)
+// ALU (unified for ALU64 and ALU32) -- direct physical-register emission
 // ---------------------------------------------------------------------------
 
 bool X86Emitter::emit_alu(const bpf_insn* insn, bool is_64) {
+    bool prev_umulh = umulh_valid_;
+    bool prev_adc_cf = adc_cf_valid_;
+    uint8_t prev_adc_reg = adc_carry_reg_;
+
     bool is_x = (insn->code & 0x08) == BPF_X;
     uint8_t op = insn->code & 0xf0;
+    uint8_t dst_x86 = BPF_REG_MAP[insn->dst_reg];
+    uint8_t src_x86 = is_x ? BPF_REG_MAP[insn->src_reg] : 0;
 
-    auto load_dst = [&]() {
-        load_bpf(insn->dst_reg, X86::RAX);
-    };
-    auto load_src = [&]() {
-        load_bpf(insn->src_reg, X86::RCX);
-    };
-    auto store_dst = [&]() {
-        store_bpf(insn->dst_reg, X86::RAX);
-    };
-
-    // ── MOV (off == 0) ──
+    // ── MOV (off == 0): preserves RAX (umulh_valid_) and EFLAGS (unless imm==0 xor) ──
     if (op == BPF_MOV && insn->off == 0) {
-        if (is_64) {
-            if (is_x && insn->dst_reg == insn->src_reg) return true;
-        }
         if (is_x) {
-            uint8_t src_x86 = BPF_REG_MAP[insn->src_reg];
-            uint8_t dst_x86 = BPF_REG_MAP[insn->dst_reg];
             if (!is_64) {
-                // 32-bit mov: 拷贝低 32 位并零扩展到 64 位，源寄存器不受影响
                 mov_r32(dst_x86, src_x86);
+                invalidate_reg_copy(insn->dst_reg);
             } else if (dst_x86 != src_x86) {
                 mov_r64(dst_x86, src_x86);
+                invalidate_reg_copy(insn->dst_reg);
+                copy_of_[insn->dst_reg] = (int8_t)insn->src_reg;
             }
         } else {
-            uint8_t dst_x86 = BPF_REG_MAP[insn->dst_reg];
-            if (is_64) {
-                // mov rax, sign-extended imm32; mov dst, rax
-                emit8(0x48); emit8(0xC7); emit8(0xC0); emit32(insn->imm);
-                mov_r64(dst_x86, X86::RAX);
-            } else {
-                // 32-bit: mov eax, imm32 (zero-extends); then mov to dst
-                emit8(0xB8); emit32(insn->imm);
-                mov_r64(dst_x86, X86::RAX);
+            mov_r_imm(dst_x86, insn->imm, is_64);
+            invalidate_reg_copy(insn->dst_reg);
+            if (insn->imm == 0) {
+                cf_valid_ = false;
+                adc_cf_valid_ = false;
             }
         }
+        on_reg_written_umulh(insn->dst_reg);
+        if (insn->dst_reg == cf_sum_) cf_valid_ = false;
+        if (insn->dst_reg == cf_op1_) cf_op1_ = 255;
+        if (insn->dst_reg == cf_op2_) cf_op2_ = 255;
+        if (insn->dst_reg == adc_carry_reg_) adc_cf_valid_ = false;
         return true;
     }
 
+    cf_valid_ = false;
+    cf_is_sub_ = false;
+    adc_cf_valid_ = false;
+
     // ── NEG ──
     if (op == BPF_NEG) {
-        load_dst();
-        if (is_64) neg64(); else neg32();
-        store_dst();
+        neg_r(dst_x86, is_64);
+        on_reg_written_umulh(insn->dst_reg);
+        invalidate_reg_copy(insn->dst_reg);
         return true;
     }
 
     // ── MOV with sign-extension (off != 0) ──
     if (op == BPF_MOV) {
         if (is_x) {
-            load_bpf(insn->src_reg, X86::RAX);
-        } else {
-            emit8(0x48); emit8(0xB8); emit64((uint64_t)(int64_t)insn->imm);
-        }
-        if (is_64) {
-            switch (insn->off) {
-            case 8:  emit8(0x48); emit8(0x0F); emit8(0xBE); emit8(0xC0); break;
-            case 16: emit8(0x48); emit8(0x0F); emit8(0xBF); emit8(0xC0); break;
-            case 32: emit8(0x48); emit8(0x63); emit8(0xC0); break;
-            default: return false;
+            if (is_64) {
+                switch (insn->off) {
+                case 8:
+                    emit8(rex(true, dst_x86 >= 8, false, src_x86 >= 8));
+                    emit8(0x0F); emit8(0xBE); emit8(modrm(3, dst_x86 & 7, src_x86 & 7));
+                    break;
+                case 16:
+                    emit8(rex(true, dst_x86 >= 8, false, src_x86 >= 8));
+                    emit8(0x0F); emit8(0xBF); emit8(modrm(3, dst_x86 & 7, src_x86 & 7));
+                    break;
+                case 32:
+                    emit8(rex(true, dst_x86 >= 8, false, src_x86 >= 8));
+                    emit8(0x63); emit8(modrm(3, dst_x86 & 7, src_x86 & 7));
+                    break;
+                default: return false;
+                }
+            } else {
+                switch (insn->off) {
+                case 8:
+                    if (dst_x86 >= 8 || src_x86 >= 4)
+                        emit8(rex(false, dst_x86 >= 8, false, src_x86 >= 8));
+                    emit8(0x0F); emit8(0xBE); emit8(modrm(3, dst_x86 & 7, src_x86 & 7));
+                    break;
+                case 16:
+                    if (dst_x86 >= 8 || src_x86 >= 8)
+                        emit8(rex(false, dst_x86 >= 8, false, src_x86 >= 8));
+                    emit8(0x0F); emit8(0xBF); emit8(modrm(3, dst_x86 & 7, src_x86 & 7));
+                    break;
+                default: return false;
+                }
             }
         } else {
-            switch (insn->off) {
-            case 8:  emit8(0x0F); emit8(0xBE); emit8(0xC0); break;
-            case 16: emit8(0x0F); emit8(0xBF); emit8(0xC0); break;
-            default: return false;
+            int64_t val = insn->imm;
+            if (is_64) {
+                switch (insn->off) {
+                case 8:  val = (int8_t)val; break;
+                case 16: val = (int16_t)val; break;
+                case 32: val = (int32_t)val; break;
+                default: return false;
+                }
+                mov_r_imm(dst_x86, (int32_t)val, true);
+            } else {
+                switch (insn->off) {
+                case 8:  val = (uint32_t)(int32_t)(int8_t)val; break;
+                case 16: val = (uint32_t)(int32_t)(int16_t)val; break;
+                default: return false;
+                }
+                mov_r_imm(dst_x86, (int32_t)(uint32_t)val, false);
             }
         }
-        store_dst();
+        on_reg_written_umulh(insn->dst_reg);
+        invalidate_reg_copy(insn->dst_reg);
         return true;
     }
 
     // ── END (byte-swap / zero-extend) ──
     if (op == BPF_END) {
+        umulh_valid_ = false;
         if (is_64) {
-            load_dst();
+            rax_cached_slot_ = -1;
+            load_bpf(insn->dst_reg, X86::RAX);
             switch (insn->imm) {
             case 16:
                 emit8(0x66); emit8(0xC1); emit8(0xC0); emit8(0x08);
@@ -825,11 +2139,12 @@ bool X86Emitter::emit_alu(const bpf_insn* insn, bool is_64) {
                 break;
             default: return false;
             }
+            store_bpf(insn->dst_reg, X86::RAX);
         } else {
             if (!is_x && insn->imm == 64) return true;
-
             if (is_x) {
-                load_dst();
+                rax_cached_slot_ = -1;
+                load_bpf(insn->dst_reg, X86::RAX);
                 switch (insn->imm) {
                 case 16:
                     emit8(0x66); emit8(0xC1); emit8(0xC0); emit8(0x08);
@@ -838,111 +2153,192 @@ bool X86Emitter::emit_alu(const bpf_insn* insn, bool is_64) {
                 case 32:
                     emit8(0x0F); emit8(0xC8);
                     break;
-                case 64: return false;
                 default: return false;
                 }
+                store_bpf(insn->dst_reg, X86::RAX);
             } else {
                 switch (insn->imm) {
-                case 16:
-                    load_dst();
-                    emit8(0x25); emit32(0xFFFF);
-                    break;
-                case 32:
-                    load_dst();
-                    emit8(0x89); emit8(0xC0);
-                    break;
+                case 16: alu_ri(4, dst_x86, 0xFFFF, false); break;
+                case 32: mov_r32(dst_x86, dst_x86); break;
                 default: return false;
                 }
             }
         }
-        store_dst();
+        invalidate_reg_copy(insn->dst_reg);
         return true;
     }
 
     // ── Peephole: no-op operations ──
-    // RFC 9669 的 w32 形式即使 no-op 也要求 dst = (u32)(dst op imm)，跳过时须就地零扩展
     if (!is_x) {
         if ((insn->imm == 0 && (op == BPF_ADD || op == BPF_SUB || op == BPF_OR ||
              op == BPF_XOR || op == BPF_LSH || op == BPF_RSH || op == BPF_ARSH)) ||
             (insn->imm == 1 && (op == BPF_MUL || op == BPF_DIV))) {
-            if (!is_64) mov_r32(BPF_REG_MAP[insn->dst_reg], BPF_REG_MAP[insn->dst_reg]);
+            if (!is_64) {
+                mov_r32(dst_x86, dst_x86);
+                on_reg_written_umulh(insn->dst_reg);
+                invalidate_reg_copy(insn->dst_reg);
+            }
             return true;
         }
     }
 
-    // ── Arithmetic / logic / shift ──
+    // ── Direct register arithmetic / logic / shift ──
     constexpr uint8_t shift_mask_64 = 0x3F;
     constexpr uint8_t shift_mask_32 = 0x1F;
 
-    load_dst();
-    if (is_x) load_src();
-
     switch (op) {
-    case BPF_ADD:  is_x ? (is_64 ? add64() : add32()) : (is_64 ? add64_imm(insn->imm) : add32_imm(insn->imm)); break;
-    case BPF_SUB:  is_x ? (is_64 ? sub64() : sub32()) : (is_64 ? sub64_imm(insn->imm) : sub32_imm(insn->imm)); break;
-    case BPF_OR:   is_x ? (is_64 ? or64()  : or32())  : (is_64 ? or64_imm(insn->imm)  : or32_imm(insn->imm));  break;
-    case BPF_AND:  is_x ? (is_64 ? and64() : and32()) : (is_64 ? and64_imm(insn->imm) : and32_imm(insn->imm)); break;
-    case BPF_XOR:  is_x ? (is_64 ? xor64() : xor32()) : (is_64 ? xor64_imm(insn->imm) : xor32_imm(insn->imm)); break;
-    case BPF_LSH:
-        if (is_x) { if (is_64) shl64_cl(); else shl32_cl(); }
-        else { if (is_64) shl64_imm(insn->imm & shift_mask_64); else shl32_imm(insn->imm & shift_mask_32); }
-        break;
-    case BPF_RSH:
-        if (is_x) { if (is_64) shr64_cl(); else shr32_cl(); }
-        else { if (is_64) shr64_imm(insn->imm & shift_mask_64); else shr32_imm(insn->imm & shift_mask_32); }
-        break;
-    case BPF_ARSH:
-        if (is_x) { if (is_64) sar64_cl(); else sar32_cl(); }
-        else { if (is_64) sar64_imm(insn->imm & shift_mask_64); else sar32_imm(insn->imm & shift_mask_32); }
-        break;
-    case BPF_MUL:  is_x ? (is_64 ? mul64() : mul32()) : (is_64 ? mul64_imm(insn->imm) : mul32_imm(insn->imm)); break;
-    case BPF_DIV: {
-        if (!is_x) {
-            // 除以常量 0：结果为 0
-            if (insn->imm == 0) {
-                if (is_64) emit8(0x48);
-                emit8(0x31); emit8(0xC0);  // xor eax, eax
-                store_dst();
-                return true;
-            }
-            // 无符号除以 2 的幂（正数）：用右移代替
-            if (insn->off == 0 && insn->imm > 0 && (insn->imm & (insn->imm - 1)) == 0) {
-                if (is_64) shr64_imm(__builtin_ctz(insn->imm));
-                else       shr32_imm(__builtin_ctz(insn->imm));
-                store_dst();
-                return true;
-            }
-            emit8(0x48); emit8(0xC7); emit8(0xC1); emit32(insn->imm);  // mov rcx, imm32
+    case BPF_ADD: {
+        int8_t old_copy = copy_of_[insn->dst_reg];
+        if (is_x && is_64 && prev_adc_cf && insn->src_reg == prev_adc_reg &&
+            insn->dst_reg != prev_adc_reg) {
+            // Hardware CF holds exact 0/1 value of prev_adc_reg: use `adc dst, 0` to break setb->movzx latency!
+            alu_ri(2, dst_x86, 0, true);
+            on_reg_written_umulh(insn->dst_reg);
+            invalidate_reg_copy(insn->dst_reg);
+            return true;
         }
+        if (is_x) alu_rr(0x01, dst_x86, src_x86, is_64);
+        else      alu_ri(0, dst_x86, insn->imm, is_64);
+        on_reg_written_umulh(insn->dst_reg);
+        invalidate_reg_copy(insn->dst_reg);
+        if (is_x && insn->dst_reg != insn->src_reg) {
+            cf_valid_ = true;
+            cf_is_sub_ = false;
+            cf_sum_ = insn->dst_reg;
+            cf_op1_ = (old_copy >= 0 && old_copy != insn->dst_reg) ? (uint8_t)old_copy : 255;
+            cf_op2_ = insn->src_reg;
+            cf_is_64_ = is_64;
+        }
+        return true;
+    }
+    case BPF_SUB: {
+        int8_t old_copy = copy_of_[insn->dst_reg];
+        if (is_x) alu_rr(0x29, dst_x86, src_x86, is_64);
+        else      alu_ri(5, dst_x86, insn->imm, is_64);
+        on_reg_written_umulh(insn->dst_reg);
+        invalidate_reg_copy(insn->dst_reg);
+        if (is_x && old_copy >= 0 && old_copy != insn->dst_reg && insn->dst_reg != insn->src_reg) {
+            // sub dst, src sets CF=1 iff old_dst < src (unsigned).
+            cf_valid_ = true;
+            cf_is_sub_ = true;
+            cf_sum_ = 255;
+            cf_op1_ = (uint8_t)old_copy;
+            cf_op2_ = insn->src_reg;
+            cf_is_64_ = is_64;
+        }
+        return true;
+    }
+    case BPF_OR:  is_x ? alu_rr(0x09, dst_x86, src_x86, is_64) : alu_ri(1, dst_x86, insn->imm, is_64); on_reg_written_umulh(insn->dst_reg); invalidate_reg_copy(insn->dst_reg); return true;
+    case BPF_AND: is_x ? alu_rr(0x21, dst_x86, src_x86, is_64) : alu_ri(4, dst_x86, insn->imm, is_64); on_reg_written_umulh(insn->dst_reg); invalidate_reg_copy(insn->dst_reg); return true;
+    case BPF_XOR: is_x ? alu_rr(0x31, dst_x86, src_x86, is_64) : alu_ri(6, dst_x86, insn->imm, is_64); on_reg_written_umulh(insn->dst_reg); invalidate_reg_copy(insn->dst_reg); return true;
+    case BPF_MUL:
+        if (is_x && is_64 && cur_bpf_idx_ >= 0 && (size_t)cur_bpf_idx_ < mul_plan_.size() &&
+            mul_plan_[cur_bpf_idx_] == 1) {
+            // Paired with a later BPF_FP_UMULH: single hardware mul produces lo -> dst and hi -> R11.
+            if (insn->dst_reg != 5) mov_r64(X86::RCX, X86::RDX);
+            mov_r64(X86::RAX, dst_x86);
+            uint8_t mul_src = (insn->dst_reg != 5 && insn->src_reg == 5) ? X86::RCX
+                            : (insn->dst_reg == 5 && insn->src_reg == 5) ? X86::RAX
+                            : src_x86;
+            emit8(rex(true, false, false, mul_src >= 8));
+            emit8(0xF7); emit8(modrm(3, 4, mul_src & 7));   // mul mul_src
+            mov_r64(X86::R11, X86::RDX);                    // hi -> R11
+            mov_r64(dst_x86, X86::RAX);                     // lo -> dst
+            if (insn->dst_reg != 5) mov_r64(X86::RDX, X86::RCX);
+            rax_cached_slot_ = -1;
+            r11_cached_slot_ = -1;
+            r11_holds_mul_hi_ = true;
+            umulh_valid_ = false;
+            invalidate_reg_copy(insn->dst_reg);
+            return true;
+        }
+        if (is_x && is_64 && prev_umulh) {
+            bool match_ab = ((insn->dst_reg == umulh_a1_ || insn->dst_reg == umulh_a2_) &&
+                             (insn->src_reg == umulh_b1_ || insn->src_reg == umulh_b2_));
+            bool match_ba = ((insn->dst_reg == umulh_b1_ || insn->dst_reg == umulh_b2_) &&
+                             (insn->src_reg == umulh_a1_ || insn->src_reg == umulh_a2_));
+            if (match_ab || match_ba) {
+                // RAX still holds lo = r1 * r2 from the preceding BPF_FP_UMULH!
+                mov_r64(dst_x86, X86::RAX);
+                on_reg_written_umulh(insn->dst_reg);
+                invalidate_reg_copy(insn->dst_reg);
+                return true;
+            }
+        }
+        is_x ? imul_rr(dst_x86, src_x86, is_64) : imul_ri(dst_x86, insn->imm, is_64);
+        on_reg_written_umulh(insn->dst_reg);
+        invalidate_reg_copy(insn->dst_reg);
+        return true;
+    case BPF_LSH:
+        if (is_x) { mov_r64(X86::RCX, src_x86); shift_r_cl(4, dst_x86, is_64); }
+        else      { shift_r_imm(4, dst_x86, (uint8_t)(insn->imm & (is_64 ? shift_mask_64 : shift_mask_32)), is_64); }
+        on_reg_written_umulh(insn->dst_reg);
+        invalidate_reg_copy(insn->dst_reg);
+        return true;
+    case BPF_RSH:
+        if (is_x) { mov_r64(X86::RCX, src_x86); shift_r_cl(5, dst_x86, is_64); }
+        else      { shift_r_imm(5, dst_x86, (uint8_t)(insn->imm & (is_64 ? shift_mask_64 : shift_mask_32)), is_64); }
+        on_reg_written_umulh(insn->dst_reg);
+        invalidate_reg_copy(insn->dst_reg);
+        return true;
+    case BPF_ARSH:
+        if (is_x) { mov_r64(X86::RCX, src_x86); shift_r_cl(7, dst_x86, is_64); }
+        else      { shift_r_imm(7, dst_x86, (uint8_t)(insn->imm & (is_64 ? shift_mask_64 : shift_mask_32)), is_64); }
+        on_reg_written_umulh(insn->dst_reg);
+        invalidate_reg_copy(insn->dst_reg);
+        return true;
+    case BPF_DIV: {
+        umulh_valid_ = false;
+        invalidate_reg_copy(insn->dst_reg);
+        if (!is_x) {
+            if (insn->imm == 0) {
+                mov_r_imm(dst_x86, 0, is_64);
+                return true;
+            }
+            if (insn->off == 0 && insn->imm > 0 && (insn->imm & (insn->imm - 1)) == 0) {
+                shift_r_imm(5, dst_x86, (uint8_t)__builtin_ctz(insn->imm), is_64);
+                return true;
+            }
+            rax_cached_slot_ = -1;
+            load_bpf(insn->dst_reg, X86::RAX);
+            emit8(0x48); emit8(0xC7); emit8(0xC1); emit32(insn->imm);  // mov rcx, imm32
+        } else {
+            rax_cached_slot_ = -1;
+            load_bpf(insn->dst_reg, X86::RAX);
+            load_bpf(insn->src_reg, X86::RCX);
+        }
+        r11_cached_slot_ = -1;
         emit_inline_div(is_64, insn->off == 0, false);
-        store_dst();
+        store_bpf(insn->dst_reg, X86::RAX);
         return true;
     }
     case BPF_MOD: {
+        umulh_valid_ = false;
+        invalidate_reg_copy(insn->dst_reg);
         if (!is_x) {
-            // 模常量 0：ALU64 结果为 dst 不变；ALU（w32）按 RFC 9669 零扩展高位
             if (insn->imm == 0) {
-                if (!is_64) mov_r32(BPF_REG_MAP[insn->dst_reg], BPF_REG_MAP[insn->dst_reg]);
+                if (!is_64) mov_r32(dst_x86, dst_x86);
                 return true;
             }
-            // 无符号模 2 的幂（正数）：用 AND 掩码代替
             if (insn->off == 0 && insn->imm > 0 && (insn->imm & (insn->imm - 1)) == 0) {
-                if (is_64) and64_imm(insn->imm - 1);
-                else       and32_imm(insn->imm - 1);
-                store_dst();
+                alu_ri(4, dst_x86, insn->imm - 1, is_64);
                 return true;
             }
+            rax_cached_slot_ = -1;
+            load_bpf(insn->dst_reg, X86::RAX);
             emit8(0x48); emit8(0xC7); emit8(0xC1); emit32(insn->imm);
+        } else {
+            rax_cached_slot_ = -1;
+            load_bpf(insn->dst_reg, X86::RAX);
+            load_bpf(insn->src_reg, X86::RCX);
         }
+        r11_cached_slot_ = -1;
         emit_inline_div(is_64, insn->off == 0, true);
-        store_dst();
+        store_bpf(insn->dst_reg, X86::RAX);
         return true;
     }
     default: return false;
     }
-
-    store_dst();
-    return true;
 }
 
 // ---------------------------------------------------------------------------
@@ -950,17 +2346,17 @@ bool X86Emitter::emit_alu(const bpf_insn* insn, bool is_64) {
 // ---------------------------------------------------------------------------
 
 bool X86Emitter::emit_ld(const bpf_insn* insn) {
+    cf_valid_ = false;
+    adc_cf_valid_ = false;
+    umulh_valid_ = false;
     uint8_t mode = insn->code & 0xe0;
     uint8_t sz = insn->code & 0x18;
     if (mode != BPF_IMM || sz != BPF_DW) return false;
     if (insn->dst_reg >= 10) return false;
 
     uint64_t imm64 = (uint64_t)(uint32_t)(insn + 1)->imm << 32 | (uint32_t)insn->imm;
-    uint8_t dst_x86 = BPF_REG_MAP[insn->dst_reg];
-
-    // mov rax, imm64; mov dst_x86, rax
-    emit8(0x48); emit8(0xB8); emit64(imm64);
-    mov_r64(dst_x86, X86::RAX);
+    mov_r_imm64(BPF_REG_MAP[insn->dst_reg], imm64);
+    invalidate_reg_copy(insn->dst_reg);
     return true;
 }
 
@@ -985,28 +2381,28 @@ bool X86Emitter::emit_ldx(const bpf_insn* insn,
     default: return false;
     }
 
-    // 直接从 BPF 源寄存器的映射 x86 寄存器读取基地址，不走内存
-    auto ctx = begin_mem_access(BPF_REG_MAP[insn->src_reg], insn->off, access_size, /*is_write=*/false);
-
-    // RAX = host pointer, 从 [RAX] 加载值
-    if (mode == BPF_MEM) {
-        switch (size_field) {
-        case BPF_DW: emit8(0x48); emit8(0x8B); emit8(0x00); break;
-        case BPF_W:  emit8(0x8B); emit8(0x00); break;
-        case BPF_H:  emit8(0x0F); emit8(0xB7); emit8(0x00); break;
-        case BPF_B:  emit8(0x0F); emit8(0xB6); emit8(0x00); break;
-        }
-    } else {
-        switch (size_field) {
-        case BPF_W:  emit8(0x48); emit8(0x63); emit8(0x00); break;
-        case BPF_H:  emit8(0x48); emit8(0x0F); emit8(0xBF); emit8(0x00); break;
-        case BPF_B:  emit8(0x48); emit8(0x0F); emit8(0xBE); emit8(0x00); break;
-        default: return false;
+    uint8_t dst = BPF_REG_MAP[insn->dst_reg];
+    if (insn->src_reg == 10 && mode == BPF_MEM && (size_field == BPF_DW || size_field == BPF_W)) {
+        if (const XmmSpillSlot* xs = find_xmm_spill(insn->off)) {
+            if (xs->is_dw) sse_movq_r64_xmm(dst, xs->xmm);
+            else           sse_movd_r32_xmm(dst, xs->xmm);
+            on_reg_written(insn->dst_reg, /*preserves_flags=*/true);
+            return true;
         }
     }
+    if (coalesce_plan_[bpf_index].mode != 0) {
+        uint8_t base_x86 = emit_coalesced_base(coalesce_plan_[bpf_index]);
+        emit_ldx_at_base(base_x86, mode, size_field, dst, (int32_t)insn->off);
+        on_reg_written(insn->dst_reg, /*preserves_flags=*/true);
+        return true;
+    }
 
-    mov_r64(BPF_REG_MAP[insn->dst_reg], X86::RAX);
+    umulh_valid_ = false;
+    invalidate_flags();
+    auto ctx = begin_mem_access(BPF_REG_MAP[insn->src_reg], insn->off, access_size, /*is_write=*/false);
+    emit_ldx_at_rax(mode, size_field, dst, 0);
     finish_mem_access(ctx, abort_patches, bpf_index);
+    invalidate_reg_copy(insn->dst_reg);
     return true;
 }
 
@@ -1029,16 +2425,16 @@ bool X86Emitter::emit_st(const bpf_insn* insn,
     default: return false;
     }
 
-    auto ctx = begin_mem_access(BPF_REG_MAP[insn->dst_reg], insn->off, access_size, /*is_write=*/true);
-
-    // [RAX] = immediate
-    switch (size_field) {
-    case BPF_DW: emit8(0x48); emit8(0xC7); emit8(0x00); emit32(insn->imm); break;
-    case BPF_W:  emit8(0xC7); emit8(0x00); emit32(insn->imm); break;
-    case BPF_H:  emit8(0x66); emit8(0xC7); emit8(0x00); emit16((uint16_t)insn->imm); break;
-    case BPF_B:  emit8(0xC6); emit8(0x00); emit8((uint8_t)insn->imm); break;
+    if (coalesce_plan_[bpf_index].mode != 0) {
+        uint8_t base_x86 = emit_coalesced_base(coalesce_plan_[bpf_index]);
+        emit_st_at_base(base_x86, size_field, insn->imm, (int32_t)insn->off);
+        return true;
     }
 
+    umulh_valid_ = false;
+    invalidate_flags();
+    auto ctx = begin_mem_access(BPF_REG_MAP[insn->dst_reg], insn->off, access_size, /*is_write=*/true);
+    emit_st_at_rax(size_field, insn->imm, 0);
     finish_mem_access(ctx, abort_patches, bpf_index);
     return true;
 }
@@ -1063,20 +2459,24 @@ bool X86Emitter::emit_stx(const bpf_insn* insn,
     default: return false;
     }
 
-    // 基址和源值都在 BPF 映射的 x86 寄存器中，begin_mem_access 只踩 RAX/RCX/R11
-    // BPF 寄存器映射不使用这三个，所以源值寄存器安全
-    auto ctx = begin_mem_access(BPF_REG_MAP[insn->dst_reg], insn->off, access_size, /*is_write=*/true);
-
-    load_bpf(insn->src_reg, X86::RCX);
-
-    // [RAX] = RCX (source value)
-    switch (size_field) {
-    case BPF_DW: emit8(0x48); emit8(0x89); emit8(0x08); break;  // mov [rax], rcx
-    case BPF_W:  emit8(0x89); emit8(0x08); break;                // mov [rax], ecx
-    case BPF_H:  emit8(0x66); emit8(0x89); emit8(0x08); break;   // mov [rax], cx
-    case BPF_B:  emit8(0x88); emit8(0x08); break;                // mov [rax], cl
+    uint8_t src = BPF_REG_MAP[insn->src_reg];
+    if (insn->dst_reg == 10 && (size_field == BPF_DW || size_field == BPF_W)) {
+        if (const XmmSpillSlot* xs = find_xmm_spill(insn->off)) {
+            if (xs->is_dw) sse_movq_xmm_r64(xs->xmm, src);
+            else           sse_movd_xmm_r32(xs->xmm, src);
+            return true;
+        }
+    }
+    if (coalesce_plan_[bpf_index].mode != 0) {
+        uint8_t base_x86 = emit_coalesced_base(coalesce_plan_[bpf_index]);
+        emit_stx_at_base(base_x86, size_field, src, (int32_t)insn->off);
+        return true;
     }
 
+    umulh_valid_ = false;
+    invalidate_flags();
+    auto ctx = begin_mem_access(BPF_REG_MAP[insn->dst_reg], insn->off, access_size, /*is_write=*/true);
+    emit_stx_at_rax(size_field, src, 0);
     finish_mem_access(ctx, abort_patches, bpf_index);
     return true;
 }
@@ -1087,6 +2487,7 @@ bool X86Emitter::emit_stx(const bpf_insn* insn,
 
 bool X86Emitter::emit_stx_atomic(const bpf_insn* insn,
                                     std::vector<AbortPatchInfo>& abort_patches, int bpf_index) {
+    reset_block_state();
     uint8_t size_field = insn->code & 0x18;
     if (size_field != BPF_DW && size_field != BPF_W) return false;
 
@@ -1234,21 +2635,18 @@ bool X86Emitter::jmp_load_operands(const bpf_insn* insn, bool is_64, uint8_t& x8
     default: return false;
     }
 
-    load_bpf(insn->dst_reg, X86::RAX);
-
+    uint8_t dst_x86 = BPF_REG_MAP[insn->dst_reg];
     if (is_test) {
         if (is_x) {
-            load_bpf(insn->src_reg, X86::RCX);
-            if (is_64) test64(); else test32();
+            test_rr(dst_x86, BPF_REG_MAP[insn->src_reg], is_64);
         } else {
-            if (is_64) test64_imm(insn->imm); else test32_imm(insn->imm);
+            test_ri(dst_x86, insn->imm, is_64);
         }
     } else {
         if (is_x) {
-            load_bpf(insn->src_reg, X86::RCX);
-            if (is_64) cmp64(); else cmp32();
+            alu_rr(0x39, dst_x86, BPF_REG_MAP[insn->src_reg], is_64);
         } else {
-            if (is_64) cmp64_imm(insn->imm); else cmp32_imm(insn->imm);
+            alu_ri(7, dst_x86, insn->imm, is_64);
         }
     }
     return true;
@@ -1256,6 +2654,9 @@ bool X86Emitter::jmp_load_operands(const bpf_insn* insn, bool is_64, uint8_t& x8
 
 bool X86Emitter::emit_jmp(const bpf_insn* insn, int current_index, bool is_64,
                             std::vector<JumpPlaceholder>& placeholders) {
+    cf_valid_ = false;
+    adc_cf_valid_ = false;
+    umulh_valid_ = false;
     uint8_t x86_cc = 0;
     if (!jmp_load_operands(insn, is_64, x86_cc)) return false;
 
@@ -1273,6 +2674,10 @@ bool X86Emitter::emit_jmp(const bpf_insn* insn, int current_index, bool is_64,
 
 // deopt 前置:vm->pc_ = imm64。配合越界跳转桩(emit 后紧跟跳 flush_and_exit 的 ja)
 void X86Emitter::emit_set_pc_imm(uint64_t gpa) {
+    rax_cached_slot_ = -1;
+    cf_valid_ = false;
+    adc_cf_valid_ = false;
+    umulh_valid_ = false;
     mov_rax_imm64(gpa);
     store_r64((int32_t)off_pc_, X86::RAX);          // vm->pc_ = rax
 }
@@ -1282,6 +2687,10 @@ void X86Emitter::emit_set_pc_imm(uint64_t gpa) {
 // 条件不成立时留下脏 pc_,后续任意退出路径都会把它当真。
 bool X86Emitter::emit_jmp_deopt(const bpf_insn* insn, bool is_64, uint64_t target_gpa,
                                 std::vector<JumpPlaceholder>& placeholders) {
+    rax_cached_slot_ = -1;
+    cf_valid_ = false;
+    adc_cf_valid_ = false;
+    umulh_valid_ = false;
     // 与 emit_jmp 相同的操作数装载 + cmp/test,拿到条件码后按反转语义发射
     uint8_t x86_cc = 0;
     if (!jmp_load_operands(insn, is_64, x86_cc)) return false;
@@ -1300,6 +2709,7 @@ bool X86Emitter::emit_jmp_deopt(const bpf_insn* insn, bool is_64, uint64_t targe
 
 void X86Emitter::emit_ja(const bpf_insn* insn, int current_index,
                            std::vector<JumpPlaceholder>& placeholders) {
+    reset_block_state();
     size_t jmp_off = size();
     jmp_rel32();
     int target = current_index + 1 + insn->off;
@@ -1308,6 +2718,7 @@ void X86Emitter::emit_ja(const bpf_insn* insn, int current_index,
 
 void X86Emitter::emit_ja32(const bpf_insn* insn, int current_index,
                              std::vector<JumpPlaceholder>& placeholders) {
+    reset_block_state();
     size_t jmp_off = size();
     jmp_rel32();
     int target = current_index + 1 + insn->imm;
@@ -1322,6 +2733,7 @@ void X86Emitter::emit_ja32(const bpf_insn* insn, int current_index,
 
 void X86Emitter::emit_call_syscall(const bpf_insn* insn, int current_index,
                                       uint64_t entry_gpa) {
+    reset_block_state();
     flush_to_vm();
 
     // 保存当前 pc（guest 地址）到 vm->pc
@@ -1341,6 +2753,7 @@ void X86Emitter::emit_call_syscall(const bpf_insn* insn, int current_index,
     patch_branch_cond(jz_off, vm_exit_offset);
 
     reload_from_vm();
+    emit_invalidate_seg_caches();
 }
 
 // ---------------------------------------------------------------------------
@@ -1354,12 +2767,13 @@ void X86Emitter::emit_call_syscall(const bpf_insn* insn, int current_index,
 // ---------------------------------------------------------------------------
 void X86Emitter::emit_call_softfp_slow(const bpf_insn* insn, int current_index,
                                          uint64_t entry_gpa) {
+    reset_block_state();
     flush_to_vm();
 
     // 保存当前 pc（guest 地址）到 vm->pc
     uint64_t insn_gpa = entry_gpa + (uint64_t)current_index * sizeof(bpf_insn);
     mov_rax_imm64(insn_gpa);
-    emit8(0x48); emit8(0x89); emit8(0x85); emit32((uint32_t)off_pc_);  // mov [rbp+off_pc], rax
+    store_r64((int32_t)off_pc_, X86::RAX);
 
     // 调用 helper_do_softfp(vm*, call_id)
     mov_r64(X86::RDI, X86::RBP);
@@ -1368,6 +2782,7 @@ void X86Emitter::emit_call_softfp_slow(const bpf_insn* insn, int current_index,
 
     // do_softfp 只写 r0、不改其他寄存器语义外的东西，但 reload 以保持一致与安全。
     reload_from_vm();
+    emit_invalidate_seg_caches();
 }
 
 // ---------------------------------------------------------------------------
@@ -1386,6 +2801,29 @@ void X86Emitter::emit_call_softfp_slow(const bpf_insn* insn, int current_index,
 
 bool X86Emitter::emit_call_softfp(const bpf_insn* insn) {
     const uint32_t imm = (uint32_t)insn->imm;
+    if (!is_inline_softfp(imm)) return false;
+
+    if (imm == BPF_FP_UMULH && cur_bpf_idx_ >= 0 &&
+        (size_t)cur_bpf_idx_ < mul_plan_.size() && mul_plan_[cur_bpf_idx_] == 2) {
+        // Paired with earlier BPF_MUL: high 64-bit product already in R11!
+        mov_r64(X86::R8, X86::R11);
+        r11_holds_mul_hi_ = false;
+        umulh_valid_ = false;
+        invalidate_reg_copy(0);
+        if (cf_sum_ == 0) cf_valid_ = false;
+        if (cf_op1_ == 0) cf_op1_ = 255;
+        if (cf_op2_ == 0) cf_op2_ = 255;
+        if (adc_carry_reg_ == 0) adc_cf_valid_ = false;
+        return true;
+    }
+
+    int8_t c1 = copy_of_[1], c2 = copy_of_[2];
+    rax_cached_slot_ = -1;
+    cf_valid_ = false;
+    adc_cf_valid_ = false;
+    umulh_valid_ = false;
+    invalidate_reg_copy(0);
+    if (imm == BPF_FP_UMULH) invalidate_reg_copy(5);
 
     // BPF 寄存器 -> x86 寄存器（与 BPF_REG_MAP 一致）。
     const uint8_t R_R0 = X86::R8;   // 结果
@@ -1631,14 +3069,19 @@ bool X86Emitter::emit_call_softfp(const bpf_insn* insn) {
     case BPF_FP_UNORD_D: emit_unord(true);  return true;
     case BPF_FP_UNORD_F: emit_unord(false); return true;
 
-    // 整数宽乘取高半：r0 = (a*b)>>64，用 x86 mulq（RDX:RAX = RAX*RCX）。
+    // 整数宽乘取高半：r0 = (a*b)>>64，用 x86 mulq（RDX:RAX = RAX*R10）。
     // mulq 破坏 RDX(=BPF r5) 不需保护：softfp call 的 r1~r5 是 caller-saved
     //（同 fadd/fsub 等；emit_inline_div 那种内联 ALU 才需保护）。
     case BPF_FP_UMULH: {
-        mov_r64(X86::RAX, R_R1);                    // rax = a
-        mov_r64(X86::RCX, R_R2);                    // rcx = b
-        emit8(0x48); emit8(0xF7); emit8(0xE1);      // mul rcx：RDX:RAX = RAX*RCX
-        mov_r64(R_R0, X86::RDX);                    // hi(RDX) -> r0
+        mov_r64(X86::RAX, R_R1);                    // rax = r1 (R9)
+        emit8(0x49); emit8(0xF7); emit8(0xE2);      // mul r10 (R10 = r2): RDX:RAX = RAX*R10
+        mov_r64(R_R0, X86::RDX);                    // hi(RDX) -> r0 (R8)
+        // RAX still holds lo = r1 * r2 for an immediately following mul64 rX, rY
+        umulh_valid_ = true;
+        umulh_a1_ = 1;
+        umulh_a2_ = (c1 >= 0 && c1 != 0 && c1 != 5) ? (uint8_t)c1 : 255;
+        umulh_b1_ = 2;
+        umulh_b2_ = (c2 >= 0 && c2 != 0 && c2 != 5) ? (uint8_t)c2 : 255;
         return true;
     }
 
@@ -1674,31 +3117,42 @@ size_t X86Emitter::emit_call_flags_check() {
     return flags_jnz;
 }
 
-size_t X86Emitter::emit_push_frame_inline(const FrameSrc& src, uint64_t ret_gpa,
-                                          std::vector<AbortPatchInfo>& abort_patches,
-                                          int bpf_index) {
+X86Emitter::PushFrameJumps X86Emitter::emit_push_frame_inline(const FrameSrc& src, uint64_t ret_gpa) {
     // 仅用 RAX/RCX/R11 scratch，不碰 r1-r5 参数与 r6-r9/r10。
-    // - 读 cur_frame[0]，解码 caller 总长 = stack_size(bit0..23) + alloca_len(bit24..47)
-    auto rctx = begin_mem_access(X86::R15, 0, 8, /*is_write=*/false);  // RAX = cur_frame host
+    // 快路径直接验证 r15 落在完整的非 CoW 主栈段 [STACK_BASE, STACK_BASE+STACK_SIZE)：
+    //   - stack_limit_w != 0 保证主栈段完整、可写且非 CoW（未拆分/mprotect/munmap）。
+    //   - (r15 - STACK_BASE) < stack_limit_w 保证 r15 >= STACK_BASE 且 [r15, r15+8) 有效；
+    //     total_len + 64 <= 0x200003E < STACK_BASE 保证 r15 - (total_len+64) 无下溢；
+    //     r11 >= STACK_BASE 保证 [frame_base, frame_base+64) 同在主栈段内。
+    //   - 未命中（pthread 栈、CoW 栈、拆分主栈或非法 r10）直接跳回 caller 的 .slow 走 C++ push_frame。
+    int32_t neg_stack_base = -(int32_t)STACK_BASE;
+    emit8(rex(true, false, false, true));                // REX.WB (R15)
+    emit8(0x8D); emit8(modrm(2, X86::RCX, X86::R15 & 7)); emit32((uint32_t)neg_stack_base);
+    emit8(0x48); emit8(0x3B); emit8(modrm(2, X86::RCX, X86::RBP));
+    emit32((uint32_t)off_stack_limit_w_);
+    size_t slow_jae = size();
+    emit8(0x0F); emit8(0x83); emit32(0);                 // JAE .slow
+
+    mov_r64(X86::RAX, X86::R15);
+    emit8(0x48); emit8(0x03); emit8(modrm(2, X86::RAX, X86::RBP));
+    emit32((uint32_t)off_stack_host_delta_);             // RAX = cur_frame_host
+
     emit8(0x48); emit8(0x8B); emit8(0x08);  // mov rcx, [rax]  (cur_frame[0])
     emit8(0x49); emit8(0x89); emit8(0xCB);  // mov r11, rcx
     emit8(0x49); emit8(0xC1); emit8(0xEB); emit8(FRAME_ALLOCA_SHIFT);  // shr r11, 24
     emit8(0x41); emit8(0x81); emit8(0xE3); emit32((uint32_t)FRAME_ALLOCA_MASK);  // and r11d, mask (alloca_len)
     emit8(0x81); emit8(0xE1); emit32((uint32_t)FRAME_SIZE_MASK);                // and ecx, mask (stack_size)
     emit8(0x44); emit8(0x01); emit8(0xD9);  // add ecx, r11d    (total_len，零扩展)
-    mov_r64(X86::RAX, X86::R15);             // mov rax, r15    (rax = r10 = old sp)
-    sub64();                                 // sub rax, rcx    (rax = r10 - caller_total_len)
-    sub64_imm(64);                           // sub rax, 64     (rax = frame_base)
-    cmp64_imm((int32_t)STACK_BASE);
+    emit8(0x48); emit8(0x83); emit8(0xC1); emit8(64);  // add rcx, 64 (total_len + 64)
+    mov_r64(X86::R11, X86::R15);            // r11 = old r10
+    alu_rr(0x29, X86::R11, X86::RCX, true); // r11 = frame_base = r10 - total_len - 64
+    alu_ri(7, X86::R11, (int32_t)STACK_BASE, true); // cmp r11, STACK_BASE
     size_t overflow_jb = size();
-    emit8(0x0F); emit8(0x82); emit32(0);     // JB .overflow (frame_base < STACK_BASE)
-    store_r64((int32_t)off_scratch_, X86::RAX);  // 暂存 frame_base（write-probe 会踩 scratch）
-    finish_mem_access(rctx, abort_patches, bpf_index);
+    emit8(0x0F); emit8(0x82); emit32(0);    // JB .overflow (frame_base < STACK_BASE)
+    // frame_base in [STACK_BASE, r10): contiguous inside the same validated non-CoW main stack mapping.
+    alu_rr(0x29, X86::RAX, X86::RCX, true); // rax = frame_base_host = cur_frame_host - (total_len + 64)
 
-    // - 写新帧 [frame_base, 64)（含 !cow 检查，覆盖 fork 后栈 CoW）
-    auto wctx = begin_mem_access(X86::RAX, 0, 64, /*is_write=*/true);  // RAX = 帧 host
-    //   [rax+0] = callee_frame（编译期读帧槽的立即数；is_signal=0、alloca_len=0
-    //             时 frame_flags_make 的编码值 == stack_size 本身）；间接调用从 IC 槽取
+    // - 写新帧 [rax, 64)
     if (src.from_slot) {
         mov_rip_literal(X86::RCX, src.lit_off);              // rcx = slot_addr（重取字面量）
         emit8(0x48); emit8(0x8B); emit8(0x49); emit8(0x10);  // mov rcx, [rcx+0x10] (callee_frame)
@@ -1716,12 +3170,9 @@ size_t X86Emitter::emit_push_frame_inline(const FrameSrc& src, uint64_t ret_gpa,
     emit8(0x4C); emit8(0x89); emit8(0x60); emit8(0x20);   // mov [rax+0x20], r12
     emit8(0x4C); emit8(0x89); emit8(0x68); emit8(0x28);   // mov [rax+0x28], r13
     emit8(0x4C); emit8(0x89); emit8(0x70); emit8(0x30);   // mov [rax+0x30], r14
-    //   r10 = frame_base（从暂存读回）。同步 vm->reg[10]：entry_fast 不 load r10，
-    //   R15 即真理源；且 .not_compiled 时 step 经正常入口也从 vm->reg[10] 读。
-    load_r64(X86::R15, (int32_t)off_scratch_);
-    store_r64((int32_t)(off_reg_ + 10 * 8), X86::R15);
-    finish_mem_access(wctx, abort_patches, bpf_index);
-    return overflow_jb;
+    //   r10 = frame_base (R11). R15 即真理源，flush_to_vm() 同步全部 11 寄存器。
+    mov_r64(X86::R15, X86::R11);
+    return {slow_jae, overflow_jb};
 }
 
 void X86Emitter::emit_call_overflow_stub(size_t overflow_jb) {
@@ -1735,51 +3186,49 @@ void X86Emitter::emit_call_overflow_stub(size_t overflow_jb) {
 }
 
 void X86Emitter::emit_call_cont_tail(uint64_t ret_gpa, std::initializer_list<size_t> cont_jmps) {
-    // .cont：callee 经 vm_exit ret 返回。无 reload——r0=R8、r6-r9/RBP 由 pop 还原。
-    //    唯 r10 须 reload（pop 还原 callee 入口 r10=frame_base，caller 需 old_sp，emit_exit
-    //    已写 vm->reg[10]）。flag-check 捕 VM_JIT_ABORT/信号；pc-check 兜底非正常返回。
+    // .cont：callee 经 vm_exit_fast ret 返回（r11 = ret_addr, rcx = old_sp, r0 = R8, r6..r9 已 pop）。
+    // 先校验 r11 == ret_gpa，再检查 flags == 0；任一不满足均转入 .cold_cont_mismatch
+    // （r11==0 说明 callee 已同步退出，直奔 vm_exit；否则先写回 pc/regs 再退出）。
     size_t cont_target = size();
     for (size_t jmp : cont_jmps) patch_branch_uncond(jmp, cont_target);
-    load_r64(X86::R15, (int32_t)(off_reg_ + 10 * 8));  // r10 = vm->reg[10] (= old_sp)
+    mov_rax_imm64(ret_gpa);
+    emit8(0x49); emit8(0x39); emit8(0xC3);  // cmp r11, rax
+    size_t cont_jne = size();
+    emit8(0x0F); emit8(0x85); emit32(0);    // JNE .cold_cont_mismatch
     emit8(0x83); emit8(modrm(2, 7, X86::RBP)); emit32((uint32_t)off_flags_);
     emit8(0x00);                            // cmp dword [rbp+off_flags], 0
     size_t cont_jnz = size();
-    emit8(0x0F); emit8(0x85); emit32(0);    // JNZ vm_exit
-    load_r64(X86::RAX, (int32_t)off_pc_);
-    emit8(0x48); emit8(0xB9); emit64(ret_gpa);       // mov rcx, ret_gpa
-    cmp64();
-    size_t cont_jne = size();
-    emit8(0x0F); emit8(0x85); emit32(0);    // JNE vm_exit
-    patch_branch_cond(cont_jnz, vm_exit_offset);
-    patch_branch_cond(cont_jne, vm_exit_offset);
+    emit8(0x0F); emit8(0x85); emit32(0);    // JNZ .cold_cont_mismatch
+    cold_cont_stubs_.push_back({cont_jne, cont_jnz});
+    mov_r64(X86::R15, X86::RCX);            // r10 = old_sp
+    emit_invalidate_seg_caches();
 }
 
 void X86Emitter::emit_call_bpf(uint64_t ret_gpa, uint64_t callee_gpa, uint64_t callee_frame,
                                std::vector<AbortPatchInfo>& abort_patches, int bpf_index,
                                std::vector<size_t>& call_cache_offs) {
-    (void)callee_gpa;
+    (void)callee_gpa; (void)abort_patches; (void)bpf_index;
+    reset_block_state();
     // -  调用点 safepoint：flags!=0 走 .slow。entry_fast 信任 x86 寄存器（见
     //    entry_fast 注释），故 fast path 无 flush。
     size_t flags_jnz = emit_call_flags_check();
 
-    // -  内联 push_frame
-    size_t overflow_jb = emit_push_frame_inline(FrameSrc{false, callee_frame, 0},
-                                                ret_gpa, abort_patches, bpf_index);
+    // -  内联 push_frame（主栈快路径未命中转 .slow）
+    auto pf = emit_push_frame_inline(FrameSrc{false, callee_frame, 0}, ret_gpa);
 
-    // -  inline cache：mov rax, [slot_addr]; test; jz .slow_resolve
-    size_t slot_imm_off = size() + 2;                      // imm64 在 mov rax,imm64 中的偏移
-    emit8(0x48); emit8(0xB8); emit64(0);                   // mov rax, <slot_addr>（占位）
-    call_cache_offs.push_back(slot_imm_off);              // compile() patch 成 &call_cache[idx]
-    emit8(0x48); emit8(0x8B); emit8(0x00);                // mov rax, [rax]（缓存 target）
-    test_rax_rax();
+    // -  inline cache：mov r11, [slot_addr]; test r11, r11; jz .slow_resolve; call r11
+    size_t slot_imm_off = size() + 2;
+    emit8(0x49); emit8(0xBB); emit64(0);                   // mov r11, <slot_addr>（占位）
+    call_cache_offs.push_back(slot_imm_off);
+    emit8(0x4D); emit8(0x8B); emit8(0x1B);                 // mov r11, [r11]（缓存 target）
+    emit8(0x4D); emit8(0x85); emit8(0xDB);                 // test r11, r11
     size_t cache_jz = size();
-    emit8(0x0F); emit8(0x84); emit32(0);                  // JZ .slow_resolve
+    emit8(0x0F); emit8(0x84); emit32(0);                   // JZ .slow_resolve
 
-    // -  cache 命中：call r11 进 entry_fast。RBP 已是 vm*，无需 mov rdi,rbp（RDI=r3，会踩参数）。
-    emit8(0x4C); emit8(0x8B); emit8(0xD8);               // mov r11, rax
-    emit8(0x41); emit8(0xFF); emit8(0xD3);                // call r11
+    // -  cache 命中：call r11 进 entry_fast。
+    emit8(0x41); emit8(0xFF); emit8(0xD3);                 // call r11
     size_t after_call_jmp = size();
-    emit8(0xE9); emit32(0);                               // jmp .cont（占位）
+    emit8(0xE9); emit32(0);                                // jmp .cont（占位）
 
     // -  .slow_resolve（cache miss）：spill r0-r5 护参 -> 查 callee 填槽 -> restore -> call r11
     size_t slow_resolve = size();
@@ -1806,9 +3255,10 @@ void X86Emitter::emit_call_bpf(uint64_t ret_gpa, uint64_t callee_gpa, uint64_t c
     emit8(0xE9); emit32(0);
     patch_branch_uncond(nc_jmp, vm_exit_offset);
 
-    // -  .slow：flags!=0 -> helper_call_bpf（push_frame+设 pc）-> vm_exit
+    // -  .slow：flags!=0 或栈快路径未命中 -> helper_call_bpf（push_frame+设 pc）-> vm_exit
     size_t slow = size();
     patch_branch_cond(flags_jnz, slow);
+    patch_branch_cond(pf.slow_jae, slow);
     flush_to_vm();
     mov_r64(X86::RDI, X86::RBP);
     emit8(0x48); emit8(0xBE); emit64(ret_gpa);
@@ -1818,7 +3268,7 @@ void X86Emitter::emit_call_bpf(uint64_t ret_gpa, uint64_t callee_gpa, uint64_t c
     emit8(0xE9); emit32(0);
     patch_branch_uncond(slow_jmp, vm_exit_offset);
 
-    emit_call_overflow_stub(overflow_jb);
+    emit_call_overflow_stub(pf.overflow_jb);
     emit_call_cont_tail(ret_gpa, {after_call_jmp, sr_jmp});
 }
 
@@ -1829,18 +3279,13 @@ void X86Emitter::emit_call_bpf(uint64_t ret_gpa, uint64_t callee_gpa, uint64_t c
 void X86Emitter::emit_call_indirect(const bpf_insn* insn, uint64_t ret_gpa,
                                       std::vector<AbortPatchInfo>& abort_patches,
                                       int bpf_index, std::vector<size_t>& ic_cache_offs) {
-    // 单型内联缓存：CPython 这类函数指针分发密集的负载里，同一站点的目标在热路径
-    // 上高度稳定（tp_as_number->nb_add 等按类型单一）。命中时走与直连 call 相同的
-    // JIT 内 push+call（免 flush/step 往返，实测间接调用每跳 ~140ns -> 直连水平）；
-    // 未命中走原慢路径并由 helper 填槽。
-    // entry/frame 不能驻留寄存器跨越 mem-access 区（TLB miss 调 helper，RAX/RCX/R11
-    // 全毁），也不能压宿主栈（rctx/wctx 的 abort 分支与 .overflow 直达 vm_exit——
-    // 定长弹出 epilogue，SP 失衡会让 vm_exit 恢复出垃圾），故都在使用点从槽重取
-    // （mov [rip+disp] 复用快路径 movabs 的同一份 imm64 字面量，占位每站点 1 个）。
+    (void)abort_patches; (void)bpf_index;
+    reset_block_state();
+    // 单型内联缓存：命中时走与直连 call 相同的 JIT 内 push+call；未命中/栈快路径未命中走 .slow。
     // -  调用点 safepoint：flags!=0 走 .slow
     size_t flags_jnz = emit_call_flags_check();
     // -  IC 检查：R11 = 目标 gpa（BPF dst 寄存器）；槽地址占位 compile() patch 成
-    //    &ic_slots[idx]
+    //    &ic_slots[idx]。先验 tag 与 entry 非空，确保进 push_frame 前所有可退回 .slow 的条件已满足。
     load_bpf(insn->dst_reg, X86::R11);
     size_t slot_a_off = size() + 2;
     emit8(0x48); emit8(0xB8); emit64(0);                      // mov rax, <slot_addr>
@@ -1849,27 +3294,26 @@ void X86Emitter::emit_call_indirect(const bpf_insn* insn, uint64_t ret_gpa,
     emit8(0x4C); emit8(0x39); emit8(0xD9);                    // cmp rcx, r11
     size_t miss_jne = size();
     emit8(0x0F); emit8(0x85); emit32(0);                      // JNE .slow
-
-    // -  内联 push_frame：frame[0] 的 callee_frame 从 IC 槽的 frame 字段取
-    size_t overflow_jb = emit_push_frame_inline(FrameSrc{true, 0, slot_a_off},
-                                                ret_gpa, abort_patches, bpf_index);
-
-    // -  命中：entry 从槽重取后 call。entry 空判 -> .slow：未填槽哨兵与
-    //    guest 垃圾目标相撞的兜底（机制见 IndirectICSlot 注释）
-    mov_rip_literal(X86::R11, slot_a_off);                    // r11 = slot_addr（重取字面量）
-    emit8(0x4D); emit8(0x8B); emit8(0x5B); emit8(0x08);       // mov r11, [r11+0x8] (entry_fast)
-    emit8(0x4D); emit8(0x85); emit8(0xDB);                    // test r11,r11
+    emit8(0x48); emit8(0x83); emit8(0x78); emit8(0x08); emit8(0x00); // cmp qword [rax+8], 0
     size_t entry_jz = size();
     emit8(0x0F); emit8(0x84); emit32(0);                      // JZ .slow
+
+    // -  内联 push_frame：frame[0] 的 callee_frame 从 IC 槽的 frame 字段取
+    auto pf = emit_push_frame_inline(FrameSrc{true, 0, slot_a_off}, ret_gpa);
+
+    // -  命中：entry 从槽重取后直接 call
+    mov_rip_literal(X86::R11, slot_a_off);                    // r11 = slot_addr（重取字面量）
+    emit8(0x4D); emit8(0x8B); emit8(0x5B); emit8(0x08);       // mov r11, [r11+0x8] (entry_fast)
     emit8(0x41); emit8(0xFF); emit8(0xD3);                    // call r11
     size_t after_call_jmp = size();
     emit8(0xE9); emit32(0);                                   // jmp .cont（占位）
 
-    // -  .slow：flags!=0 / IC miss / entry 未填。flush + helper（填槽）-> vm_exit
+    // -  .slow：flags!=0 / IC miss / entry 未填 / 栈快路径未命中。flush + helper（填槽）-> vm_exit
     size_t slow = size();
     patch_branch_cond(flags_jnz, slow);
     patch_branch_cond(miss_jne, slow);
     patch_branch_cond(entry_jz, slow);
+    patch_branch_cond(pf.slow_jae, slow);
     flush_to_vm();
     load_r64(X86::RDX, (int32_t)(off_reg_ + insn->dst_reg * 8));
     mov_r64(X86::RDI, X86::RBP);
@@ -1880,7 +3324,7 @@ void X86Emitter::emit_call_indirect(const bpf_insn* insn, uint64_t ret_gpa,
     emit8(0xE9); emit32(0);
     patch_branch_uncond(slow_jmp, vm_exit_offset);
 
-    emit_call_overflow_stub(overflow_jb);
+    emit_call_overflow_stub(pf.overflow_jb);
     emit_call_cont_tail(ret_gpa, {after_call_jmp});
 }
 
@@ -1895,53 +3339,42 @@ void X86Emitter::emit_call_indirect(const bpf_insn* insn, uint64_t ret_gpa,
 // ---------------------------------------------------------------------------
 
 void X86Emitter::emit_exit(std::vector<AbortPatchInfo>& abort_patches, int bpf_index) {
-    // -  内联 pop_frame：读 frame[0..6]（56B = 普通帧头 flags/old_sp/RA + r6..r9 槽；
-    //    信号帧分流到 helper_pop_frame，frame[7..12] 不再内联读取）。
+    reset_block_state();
+    // -  内联 pop_frame：经栈直通快路径读帧头。entry_fast 入口走零 vm->reg[] 写回快路径
+    //    （通过 r11=ret_addr、rcx=old_sp 直返 .cont，r6..r9 由 vm_exit_fast pop 恢复）。
     auto ctx = begin_mem_access(X86::R15, 0, 56, /*is_write=*/false);  // RAX = frame host
     emit8(0x48); emit8(0x8B); emit8(0x48); emit8(0x10);   // mov rcx, [rax+0x10]  (ret_addr = frame[2])
-    emit8(0x4C); emit8(0x8B); emit8(0x18);               // mov r11, [rax]      (frame[0] flags，检测 is_signal)
-    store_r64((int32_t)off_scratch_, X86::RAX);           // 暂存 frame host（正常返回路径复用）
-    emit8(0x48); emit8(0x8B); emit8(0x40); emit8(0x08);   // mov rax, [rax+0x08]  (old_sp = frame[1]，RAX 中转；不碰 RDX=BPF r5)
     finish_mem_access(ctx, abort_patches, bpf_index);
 
     // -  栈底检查：ret_addr==0 -> 哨兵帧（程序退出），置 VM_EXITED。
     emit8(0x48); emit8(0x85); emit8(0xC9);                 // test rcx, rcx
     size_t stack_bottom_jz = size();
-    emit8(0x0F); emit8(0x84); emit32(0);                  // JZ .stack_bottom
+    emit8(0x0F); emit8(0x84); emit32(0);                   // JZ .stack_bottom
 
-    // -  信号帧（bit48；SA_SIGINFO 帧 bit49 必伴随置位）不走内联恢复：r0..r5 槽恢复、
-    //    signal_depth 维护、SA_SIGINFO 的 ucontext 恢复（rt_sigreturn 语义）统一由
-    //    helper_pop_frame（C++ pop_frame 单一来源）完成，避免两条路径行为分叉。
-    //    判定先于普通帧写回，信号路径不产生任何被覆盖的 store。信号返回非热路径，
-    //    C 调用代价可忽略。普通帧（bit48=0）跳到 .no_signal。
-    emit8(0x49); emit8(0xC1); emit8(0xEB); emit8(48);     // shr r11, 48
-    emit8(0x45); emit8(0x85); emit8(0xDB);                 // test r11d, r11d
-    size_t sig_je = size();
-    emit8(0x0F); emit8(0x84); emit32(0);                   // JE .no_signal
-    // -  .signal_pop：helper_pop_frame 重读帧恢复现场，返回恢复后 pc（普通信号帧 =
-    //    RA，SA_SIGINFO 帧 = gregs[REG_PC]）。pop_frame 用 vm->reg[10] 定位帧，
-    //    从 R15（BPF r10 = 帧基址）写入。
-    store_r64((int32_t)(off_reg_ + 10 * 8), X86::R15);
-    mov_r64(X86::RDI, X86::RBP);
-    call_helper(helpers_->pop_frame);
-    store_r64((int32_t)off_pc_, X86::RAX);                 // vm->pc_ = resumed pc
-    size_t sig_jmp = size();
+    // -  信号帧检查（frame[0] bit48/49 = byte +6 bit0/1）：非零走 .signal_pop
+    emit8(0xF6); emit8(0x40); emit8(0x06); emit8(0x03);   // test byte [rax+6], 3
+    size_t sig_jnz = size();
+    emit8(0x0F); emit8(0x85); emit32(0);                   // JNZ .signal_pop
+
+    // -  快返分支（entry_fast 调用）：免 16 次 vm->reg[] / frame[3..6] 内存访问
+    emit8(0x80); emit8(0x7C); emit8(0x24); emit8((uint8_t)kFastEntryFlagOff); emit8(0x00);
+    size_t slow_exit_je = size();
+    emit8(0x0F); emit8(0x84); emit32(0);                   // JE .slow_exit
+    emit8(0x49); emit8(0x89); emit8(0xCB);                 // mov r11, rcx (ret_addr != 0)
+    emit8(0x48); emit8(0x8B); emit8(0x48); emit8(0x08);   // mov rcx, [rax+0x08] (old_sp)
+    size_t fast_ret_jmp = size();
     emit8(0xE9); emit32(0);
-    patch_branch_uncond(sig_jmp, vm_exit_offset);
+    patch_branch_uncond(fast_ret_jmp, vm_exit_fast_offset_);
 
-    // -  .no_signal：普通帧内联恢复。vm->pc_ = ret_addr；vm->reg[0..5]=物理寄存器
-    //    终值（r1-r5 是 caller-saved，调用者可见被调函数的写入——与解释器的全局
-    //    寄存器语义一致，慢速调用路径经 vm_exit 重载后才能看到）；r6..r9/10 从帧
-    //    取写 vm->reg[]（callee-saved 恢复）。
-    size_t no_signal = size();
-    patch_branch_cond(sig_je, no_signal);
+    // -  .slow_exit：正常入口（vm::step 调用）退回时完整写回 vm->pc_ 和 vm->reg[0..10]。
+    patch_branch_cond(slow_exit_je, size());
     store_r64((int32_t)off_pc_, X86::RCX);                 // vm->pc_ = ret_addr
     store_r64((int32_t)(off_reg_ + 0 * 8), X86::R8);       // vm->reg[0] = r0
     for (int i = 1; i <= 5; i++) {
         store_r64((int32_t)(off_reg_ + i * 8), BPF_REG_MAP[i]);
     }
-    store_r64((int32_t)(off_reg_ + 10 * 8), X86::RAX);     // vm->reg[10] = old_sp(RAX 中转，见前)
-    load_r64(X86::RAX, (int32_t)off_scratch_);             // RAX = frame host
+    emit8(0x48); emit8(0x8B); emit8(0x48); emit8(0x08);   // mov rcx, [rax+0x08]  (old_sp)
+    store_r64((int32_t)(off_reg_ + 10 * 8), X86::RCX);
     emit8(0x48); emit8(0x8B); emit8(0x48); emit8(0x18);   // mov rcx, [rax+0x18]  (r6)
     store_r64((int32_t)(off_reg_ + 6 * 8), X86::RCX);
     emit8(0x48); emit8(0x8B); emit8(0x48); emit8(0x20);   // mov rcx, [rax+0x20]  (r7)
@@ -1950,15 +3383,22 @@ void X86Emitter::emit_exit(std::vector<AbortPatchInfo>& abort_patches, int bpf_i
     store_r64((int32_t)(off_reg_ + 8 * 8), X86::RCX);
     emit8(0x48); emit8(0x8B); emit8(0x48); emit8(0x30);   // mov rcx, [rax+0x30]  (r9)
     store_r64((int32_t)(off_reg_ + 9 * 8), X86::RCX);
-
     size_t exit_jmp = size();
     emit8(0xE9); emit32(0);
     patch_branch_uncond(exit_jmp, vm_exit_offset);
 
-    // -  .stack_bottom：flush 全部寄存器（顶层退出无调用者需要恢复，物理寄存器
-    //    即程序终值，run() 之后的 r() 检查依赖此写回）+ 置 VM_EXITED + vm_exit
-    size_t stack_bottom = size();
-    patch_branch_cond(stack_bottom_jz, stack_bottom);
+    // -  .signal_pop：信号帧交由 helper_pop_frame（C++ pop_frame 单一来源）。
+    patch_branch_cond(sig_jnz, size());
+    store_r64((int32_t)(off_reg_ + 10 * 8), X86::R15);
+    mov_r64(X86::RDI, X86::RBP);
+    call_helper(helpers_->pop_frame);
+    store_r64((int32_t)off_pc_, X86::RAX);
+    size_t sig_jmp = size();
+    emit8(0xE9); emit32(0);
+    patch_branch_uncond(sig_jmp, vm_exit_offset);
+
+    // -  .stack_bottom：flush 全部寄存器 + 置 VM_EXITED + vm_exit
+    patch_branch_cond(stack_bottom_jz, size());
     flush_to_vm();
     emit8(0xF0); emit8(0x83); emit8(0x8D); emit32((uint32_t)off_flags_); emit8(0x01);
     size_t sb_jmp = size();
@@ -1975,14 +3415,25 @@ void X86Emitter::emit_exit(std::vector<AbortPatchInfo>& abort_patches, int bpf_i
 // ---------------------------------------------------------------------------
 
 size_t X86Emitter::emit_prologue() {
+    auto emit_adj_rsp = [&](bool is_sub) {
+        uint8_t modrm_byte = is_sub ? 0xEC : 0xC4;
+        if (frame_bytes_ <= 127) {
+            emit8(0x48); emit8(0x83); emit8(modrm_byte); emit8((uint8_t)frame_bytes_);
+        } else {
+            emit8(0x48); emit8(0x81); emit8(modrm_byte); emit32((uint32_t)frame_bytes_);
+        }
+    };
+
     push_rbp();
     push_reg(X86::RBX);
     push_reg(X86::R12);
     push_reg(X86::R13);
     push_reg(X86::R14);
     push_reg(X86::R15);
-    // 对齐栈到 16 字节（6 pushes + return addr = 56 bytes, +8 = 64）
-    emit8(0x48); emit8(0x83); emit8(0xEC); emit8(0x08);  // sub rsp, 8
+    // 对齐栈到 16 字节并预留宿主栈槽（槽 0=r10, 1..6=host_base, 7..12=guest_base, 13=is_fast_entry,
+    // 14+=循环段缓存 [gb, adj_lim, delta]）。
+    emit_adj_rsp(true);
+    emit8(0xC6); emit8(0x44); emit8(0x24); emit8(0x68); emit8(0x00); // mov byte [rsp+104], 0
 
     // RBP = vm* 指针
     mov_r64(X86::RBP, X86::RDI);
@@ -1995,9 +3446,11 @@ size_t X86Emitter::emit_prologue() {
     jmp_rel32();
     size_t entry_jmp_offset = size() - 5;
 
-    // .vm_exit: 恢复 callee-saved 并返回
+    // .vm_exit: 置 r11=0（非快返哨兵），然后落入 .vm_exit_fast 恢复 callee-saved 并返回
     vm_exit_offset = size();
-    emit8(0x48); emit8(0x83); emit8(0xC4); emit8(0x08);  // add rsp, 8
+    emit8(0x45); emit8(0x31); emit8(0xDB);    // xor r11d, r11d
+    vm_exit_fast_offset_ = size();
+    emit_adj_rsp(false);
     pop_reg(X86::R15);
     pop_reg(X86::R14);
     pop_reg(X86::R13);
@@ -2006,24 +3459,19 @@ size_t X86Emitter::emit_prologue() {
     pop_rbp();
     emit8(0xC3);                              // ret
 
-    // .flush_and_exit: 将全部 BPF 寄存器写回 vm->reg[]，然后跳到 .vm_exit
-    //
-    // 到达此处的路径要求：x86 中的 BPF 寄存器值是有效的。
-    // 典型场景：memory abort（TLB miss 后 null 返回、bounds check 失败等）。
-    // 对于 helper CALL 后的路径（safepoint 等），caller-saved 寄存器已被踩掉，
-    // 这些路径必须在 CALL 前 flush，然后直接跳 vm_exit，不经过此处。
+    // .flush_and_exit: 先把提升到 XMM 的私有栈槽写回 guest 栈，再落入 .raw_flush_and_exit
     size_t flush_and_exit_offset = size();
-    for (int i = 0; i < 10; i++) {
+    flush_and_exit_offset_ = flush_and_exit_offset;
+    emit_flush_xmm_spills();
+    raw_flush_and_exit_offset_ = size();
+    for (int i = 0; i < 11; i++) {
         store_r64((int32_t)(off_reg_ + i * 8), BPF_REG_MAP[i]);
     }
     size_t jmp_off = size();
     emit8(0xE9); emit32(0);
     patch_branch_uncond(jmp_off, vm_exit_offset);
 
-    // .entry_fast: 跨函数直跳第二入口（caller 用 call r11 进入）。跳过 .entry safepoint
-    //   （caller 已做 flags-check），且不从 vm->reg[] 加载——caller 在 call r11 前已把
-    //   r1-r5(参数)、r6-r9(callee-saved)、r10(frame_base 由 push_frame 设入 R15) 备好，
-    //   r0 为死值，RBP=vm* 跨 call 保留。故无 flush/reload、无 mov rbp,rdi（RDI=r3 会踩参数）。
+    // .entry_fast: 跨函数直跳第二入口（caller 用 call r11 进入）。
     entry_fast_offset = size();
     push_rbp();
     push_reg(X86::RBX);
@@ -2031,7 +3479,8 @@ size_t X86Emitter::emit_prologue() {
     push_reg(X86::R13);
     push_reg(X86::R14);
     push_reg(X86::R15);
-    emit8(0x48); emit8(0x83); emit8(0xEC); emit8(0x08);  // sub rsp, 8
+    emit_adj_rsp(true);
+    emit8(0xC6); emit8(0x44); emit8(0x24); emit8((uint8_t)kFastEntryFlagOff); emit8(0x01);
     jmp_rel32();
     size_t fast_jmp_offset = size() - 5;
 
@@ -2066,13 +3515,14 @@ size_t X86Emitter::emit_prologue() {
 // ---------------------------------------------------------------------------
 
 void X86Emitter::emit_safepoint(uint32_t loop_body_size, uint64_t insn_gpa) {
+    reset_block_state();
     if (insn_count_enabled_) {
         // --- 指令计数递增 ---
         // mov rax, qword [rbp + off_insn_count_]
         emit8(0x48); emit8(0x8B); emit8(modrm(2, X86::RAX, X86::RBP));
         emit32((uint32_t)off_insn_count_);
         // add rax, loop_body_size
-        add64_imm((int32_t)loop_body_size);
+        alu_ri(0, X86::RAX, (int32_t)loop_body_size, true);
         // mov qword [rbp + off_insn_count_], rax
         emit8(0x48); emit8(0x89); emit8(modrm(2, X86::RAX, X86::RBP));
         emit32((uint32_t)off_insn_count_);
@@ -2099,43 +3549,195 @@ void X86Emitter::emit_safepoint(uint32_t loop_body_size, uint64_t insn_gpa) {
         }
     }
 
-    // 快速路径：cmp dword [rbp + off_flags_], 0
+    // 快速路径：cmp dword [rbp + off_flags_], 0; JNZ .cold_safepoint (fall-through)
     emit8(0x83); emit8(modrm(2, 7, X86::RBP)); emit32((uint32_t)off_flags_);
     emit8(0x00);
     size_t flags_jnz = size();
-    emit8(0x0F); emit8(0x85); emit32(0);     // JNZ .slow_safepoint
+    emit8(0x0F); emit8(0x85); emit32(0);     // JNZ .cold_safepoint
+    cold_safepoint_stubs_.push_back({flags_jnz, size(), insn_gpa});
+}
 
-    // 快速路径：无异常也无待处理信号，跳过
-    size_t fast_jmp = size();
-    emit8(0xE9); emit32(0);                  // JMP .done
+// ---------------------------------------------------------------------------
+// Peephole fusion: branchless select (carry idioms) & mul+UMULH pairing
+// ---------------------------------------------------------------------------
 
-    // .slow_safepoint: flush 所有寄存器 + 调用 helper
-    size_t slow_start = size();
-    patch_branch_cond(flags_jnz, slow_start);
+int X86Emitter::try_emit_peephole(const bpf_insn* entry_pc, int idx, int num_insns,
+                                  std::vector<JumpPlaceholder>& placeholders) {
+    auto is_orig_target = [&](int i) -> bool { return orig_in_[i] > 0; };
+    auto emit_mov_val = [&](uint8_t target_x86, const bpf_insn& mov_ins) {
+        bool is_64 = (mov_ins.code & 0x07) == BPF_ALU64;
+        bool is_x  = (mov_ins.code & 0x08) == BPF_X;
+        if (is_x) {
+            uint8_t src_x86 = BPF_REG_MAP[mov_ins.src_reg];
+            if (!is_64) mov_r32(target_x86, src_x86);
+            else if (target_x86 != src_x86) mov_r64(target_x86, src_x86);
+        } else {
+            mov_r_imm(target_x86, mov_ins.imm, is_64);
+        }
+    };
+    auto emit_cmov_rax = [&](uint8_t dst_x86, uint8_t cc) {
+        emit8(rex(true, dst_x86 >= 8, false, false));
+        emit8(0x0F); emit8(0x40 | (cc & 0x0F));
+        emit8(modrm(3, dst_x86 & 7, X86::RAX));
+    };
 
-    flush_to_vm();
+    // Carry-chain adc fusion (2 insns): after setb/movzx carry into adc_carry_reg_,
+    // fuse `add64 rAcc, rOther; add64 rAcc, adc_carry_reg_` -> single `adc rAcc, rOther`.
+    if (adc_cf_valid_ && idx + 1 < num_insns && !is_orig_target(idx + 1)) {
+        const bpf_insn& i0 = entry_pc[idx];
+        const bpf_insn& i1 = entry_pc[idx + 1];
+        if (i0.code == (BPF_ALU64 | BPF_ADD | BPF_X) &&
+            i1.code == (BPF_ALU64 | BPF_ADD | BPF_X) &&
+            i0.dst_reg == i1.dst_reg && i0.dst_reg < 10 &&
+            i0.dst_reg != adc_carry_reg_ && i0.src_reg != adc_carry_reg_ &&
+            i1.src_reg == adc_carry_reg_) {
+            alu_rr(0x11, BPF_REG_MAP[i0.dst_reg], BPF_REG_MAP[i0.src_reg], true);
+            on_reg_written(i0.dst_reg, /*preserves_flags=*/false);
+            return 2;
+        }
+    }
 
-    // 写当前 guest pc 到 vm->pc。JIT 的"寄存器驻留纯执行段"不维护 vm->pc，
-    // 但 safepoint 的 slow path 会调用 helper_safepoint -> handle_signals，后者用
-    // vm->pc 作为信号返回帧的返回地址。若不写回，vm->pc 会停在最后一次
-    // emit_call_syscall 的 stale 值上，导致信号处理返回后回到错误的 pc（如重复
-    // 执行一条 syscall 形式的 call 指令）。insn_gpa 是本 safepoint 所在 BPF 指令
-    // （循环头）的 guest 地址，即信号返回后应当恢复执行的位置。
-    // RAX 作写 pc 的专用 scratch（非参数寄存器；对应 aarch64 版用 X2）。
-    mov_rax_imm64(insn_gpa);
-    emit8(0x48); emit8(0x89); emit8(0x85); emit32((uint32_t)off_pc_);  // mov [rbp+off_pc], rax
+    // 3-insn select fusion: mov rd, v1; jcc a, b, +1; mov rd, v2 -> setcc / cmovcc / adc
+    if (idx + 2 < num_insns && !is_orig_target(idx + 1) && !is_orig_target(idx + 2)) {
+        const bpf_insn& i0 = entry_pc[idx];
+        const bpf_insn& i1 = entry_pc[idx + 1];
+        const bpf_insn& i2 = entry_pc[idx + 2];
+        if (is_simple_mov(i0) && is_cond_jmp_skip1(i1) && is_simple_mov(i2) &&
+            i0.dst_reg == i2.dst_reg) {
+            uint8_t rd = i0.dst_reg;
+            bool jcc_is_x  = (i1.code & 0x08) == BPF_X;
+            bool jcc_is_64 = (i1.code & 0x07) == BPF_JMP;
+            bool i2_reads_rd = ((i2.code & 0x08) == BPF_X && i2.src_reg == rd);
+            if (!i2_reads_rd && rd != i1.dst_reg && (!jcc_is_x || rd != i1.src_reg)) {
+                uint8_t dst_x86 = BPF_REG_MAP[rd];
+                bool imm0 = (i0.code & 0x08) == BPF_K;
+                bool imm2 = (i2.code & 0x08) == BPF_K;
+                // Fast path: boolean 1/0 or 0/1 (carry/borrow idioms in OpenSSL BN)
+                if (imm0 && imm2 &&
+                    ((i0.imm == 1 && i2.imm == 0) || (i0.imm == 0 && i2.imm == 1))) {
+                    uint8_t x86_cc = 0;
+                    uint8_t jop = i1.code & 0xf0;
+                    bool reuse_add_cf = (cf_valid_ && !cf_is_sub_ && jcc_is_64 == cf_is_64_ && jcc_is_x &&
+                                         i1.dst_reg == cf_sum_ &&
+                                         (i1.src_reg == cf_op1_ || i1.src_reg == cf_op2_) &&
+                                         (jop == BPF_JLT || jop == BPF_JGE));
+                    bool reuse_sub_cf = (cf_valid_ && cf_is_sub_ && jcc_is_64 == cf_is_64_ && jcc_is_x &&
+                                         i1.dst_reg == cf_op1_ && i1.src_reg == cf_op2_ &&
+                                         (jop == BPF_JLT || jop == BPF_JGE));
+                    bool ok = false;
+                    if (reuse_add_cf || reuse_sub_cf) {
+                        x86_cc = (jop == BPF_JLT) ? 0x82 : 0x83;
+                        ok = true;
+                    } else {
+                        ok = jmp_load_operands(&i1, jcc_is_64, x86_cc);
+                    }
+                    if (ok) {
+                        if (i0.imm == 0) x86_cc ^= 1;
+                        bool is_setb = ((x86_cc & 0x0F) == 0x02);
+                        bool next_wants_adc_cf = false;
+                        if (is_setb && idx + 3 < num_insns && eff_in_[idx + 3] == 0) {
+                            const bpf_insn& i3 = entry_pc[idx + 3];
+                            if (i3.code == (BPF_ALU64 | BPF_ADD | BPF_X) && i3.dst_reg < 10 &&
+                                i3.dst_reg != rd) {
+                                if (i3.src_reg == rd) {
+                                    next_wants_adc_cf = true;
+                                } else if (idx + 4 < num_insns && eff_in_[idx + 4] == 0 &&
+                                           i3.src_reg != rd) {
+                                    const bpf_insn& i4 = entry_pc[idx + 4];
+                                    if (i4.code == (BPF_ALU64 | BPF_ADD | BPF_X) &&
+                                        i4.dst_reg == i3.dst_reg && i4.src_reg == rd) {
+                                        next_wants_adc_cf = true;
+                                    }
+                                }
+                            }
+                        }
+                        if (is_setb && !next_wants_adc_cf) {
+                            // mov dst32, 0 (preserves CF) + adc dst32, 0 (1-cycle carry)
+                            if (dst_x86 >= 8) emit8(rex(false, false, false, true));
+                            emit8(0xB8 | (dst_x86 & 7)); emit32(0);
+                            alu_ri(2, dst_x86, 0, false);
+                            adc_cf_valid_ = false;
+                        } else {
+                            // Use CL (not AL) so RAX stays cached (host_slot and UMULH lo product).
+                            emit8(0x0F); emit8(0x90 | (x86_cc & 0x0F)); emit8(0xC1); // setcc cl
+                            if (dst_x86 >= 8) emit8(rex(false, true, false, false));
+                            emit8(0x0F); emit8(0xB6); emit8(modrm(3, dst_x86 & 7, X86::RCX)); // movzx dst32, cl
+                            adc_cf_valid_ = is_setb;
+                            adc_carry_reg_ = rd;
+                        }
+                        cf_valid_ = false;
+                        on_reg_written_umulh(rd);
+                        invalidate_reg_copy(rd);
+                        return 3;
+                    }
+                }
+                // General 3-insn select via CMOV: rax = v1 (true), dst = v2 (false), cmovcc dst, rax
+                size_t saved = size();
+                emit_mov_val(X86::RAX, i0);
+                emit_mov_val(dst_x86, i2);
+                uint8_t x86_cc = 0;
+                if (jmp_load_operands(&i1, jcc_is_64, x86_cc)) {
+                    emit_cmov_rax(dst_x86, x86_cc);
+                    rax_cached_slot_ = -1;
+                    umulh_valid_ = false;
+                    on_reg_written(rd, /*preserves_flags=*/false);
+                    return 3;
+                }
+                buf_.resize(saved);
+            }
+        }
+    }
 
-    mov_r64(X86::RDI, X86::RBP);
-    call_helper(helpers_->safepoint);
-    test_eax_eax();
-    size_t sp_jne = size();
-    emit8(0x0F); emit8(0x85); emit32(0);     // JNE .vm_exit
-    patch_branch_cond(sp_jne, vm_exit_offset);
-    reload_caller_saved();
+    // Loop-tail select fusion (3 insns): jcc a, b, T; mov rd, val; ja T (same in-span target T)
+    if (idx + 2 < num_insns && !is_orig_target(idx + 1) && !is_orig_target(idx + 2)) {
+        const bpf_insn& i0 = entry_pc[idx];
+        const bpf_insn& i1 = entry_pc[idx + 1];
+        const bpf_insn& i2 = entry_pc[idx + 2];
+        uint8_t c0 = i0.code & 0x07, op0 = i0.code & 0xf0;
+        if ((c0 == BPF_JMP || c0 == BPF_JMP32) &&
+            op0 != BPF_JA && op0 != BPF_CALL && op0 != BPF_EXIT &&
+            is_simple_mov(i1) && i2.code == (BPF_JMP | BPF_JA)) {
+            int t0 = idx + 1 + i0.off;
+            int t2 = idx + 3 + i2.off;
+            if (t0 == t2 && t0 >= 0 && t0 < num_insns) {
+                bool jcc_is_64 = (c0 == BPF_JMP);
+                size_t saved = size();
+                emit_mov_val(X86::RAX, i1);
+                uint8_t x86_cc = 0;
+                if (jmp_load_operands(&i0, jcc_is_64, x86_cc)) {
+                    emit_cmov_rax(BPF_REG_MAP[i1.dst_reg], x86_cc ^ 1);
+                    size_t jmp_off = size();
+                    jmp_rel32();
+                    placeholders.push_back({jmp_off, t0, PlaceholderKind::Unconditional});
+                    reset_block_state();
+                    return 3;
+                }
+                buf_.resize(saved);
+            }
+        }
+    }
 
-    // .done
-    size_t done = size();
-    patch_branch_uncond(fast_jmp, done);
+    // 2-insn conditional move fusion: jcc a, b, +1; mov rd, val -> cmov!cc rd, val
+    if (idx + 1 < num_insns && !is_orig_target(idx + 1)) {
+        const bpf_insn& i0 = entry_pc[idx];
+        const bpf_insn& i1 = entry_pc[idx + 1];
+        if (is_cond_jmp_skip1(i0) && is_simple_mov(i1)) {
+            bool jcc_is_64 = (i0.code & 0x07) == BPF_JMP;
+            size_t saved = size();
+            emit_mov_val(X86::RAX, i1);
+            uint8_t x86_cc = 0;
+            if (jmp_load_operands(&i0, jcc_is_64, x86_cc)) {
+                emit_cmov_rax(BPF_REG_MAP[i1.dst_reg], x86_cc ^ 1);
+                rax_cached_slot_ = -1;
+                umulh_valid_ = false;
+                on_reg_written(i1.dst_reg, /*preserves_flags=*/false);
+                return 2;
+            }
+            buf_.resize(saved);
+        }
+    }
+
+    return 0;
 }
 
 #endif // __x86_64__

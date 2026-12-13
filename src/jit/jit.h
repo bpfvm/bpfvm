@@ -54,6 +54,8 @@ struct MemAccessContext {
     size_t slow_start = 0;            // offset of .slow label
     size_t done_offset = 0;           // offset of .done label (after load/store code)
     size_t done_jmp = 0;              // offset of JMP .done (fast path) — needs patching
+    int access_size = 0;
+    bool is_write = false;
 };
 
 // ---------------------------------------------------------------------------
@@ -115,6 +117,7 @@ struct HelperTable {
     void* return_to_caller = nullptr;
     void* mmu = nullptr;
     void* mmu_w = nullptr;
+    void* mmu_stable = nullptr;
     // (vm*, callee_gpa, uint64_t* slot) -> void*: inline cache miss 慢路径。查 callee；
     //   命中则 *slot=target 返回 target，未编译则 v->pc_=callee_gpa 返回 nullptr。
     void* resolve_and_cache = nullptr;

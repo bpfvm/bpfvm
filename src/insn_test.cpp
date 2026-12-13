@@ -1,6 +1,7 @@
 #include <elf.h>
 #include "insn.h"
 #include "include/bpf_syscall.h"
+#include "include/bpf_fp.h"
 #include <iostream>
 #include <cassert>
 #include <cstdio>
@@ -1927,6 +1928,418 @@ void test_load_elf_filesz_overflow_rejected() {
     assert(success);
 }
 
+// ---------------------------------------------------------------------------
+// JIT optimization regression tests (run under both interpreter and JIT_THRESHOLD=0)
+// ---------------------------------------------------------------------------
+
+void test_jit_branchless_select_and_adc() {
+    std::cout << "--- Running Test: test_jit_branchless_select_and_adc ---" << std::endl;
+    // Exercises:
+    // - add + CF reuse -> dead-carry pure `adc rAcc, rOther`
+    // - add + CF reuse -> `mov dst32, 0; adc dst32, 0` (live carry consumed later)
+    // - sub + CF reuse -> borrow carry
+    // - general 3-insn cmovcc & 2-insn cmov!cc
+    // - 3-insn branchless tail-select `jcc T; mov; ja T`
+    bpf_insn prog[] = {
+        // r1 = 0xFFFFFFFFFFFFFFFF, r2 = 5 -> r3 = r1 + r2 = 4, carry = 1
+        {BPF_ALU64 | BPF_MOV | BPF_K, 1, 0, 0, -1},
+        {BPF_ALU64 | BPF_MOV | BPF_K, 2, 0, 0, 5},
+        {BPF_ALU64 | BPF_MOV | BPF_X, 3, 1, 0, 0},
+        {BPF_ALU64 | BPF_ADD | BPF_X, 3, 2, 0, 0},       // r3 = 4, CF=1
+        // Dead-carry adc fusion: r4 = (r3 < r1), r6 = 10 + 20 + r4 = 31, r4 overwritten right after
+        {BPF_ALU64 | BPF_MOV | BPF_K, 6, 0, 0, 10},
+        {BPF_ALU64 | BPF_MOV | BPF_K, 7, 0, 0, 20},
+        {BPF_ALU | BPF_MOV | BPF_K, 4, 0, 0, 1},
+        {BPF_JMP | BPF_JLT | BPF_X, 3, 1, 1, 0},
+        {BPF_ALU | BPF_MOV | BPF_K, 4, 0, 0, 0},
+        {BPF_ALU64 | BPF_ADD | BPF_X, 6, 7, 0, 0},
+        {BPF_ALU64 | BPF_ADD | BPF_X, 6, 4, 0, 0},       // r6 = 31
+        {BPF_ALU64 | BPF_MOV | BPF_K, 4, 0, 0, 0},       // kills r4
+
+        // Sub CF reuse: r8 = 3, r9 = 10 -> r5 = r8 - r9 (borrow=1)
+        {BPF_ALU64 | BPF_MOV | BPF_K, 8, 0, 0, 3},
+        {BPF_ALU64 | BPF_MOV | BPF_K, 9, 0, 0, 10},
+        {BPF_ALU64 | BPF_MOV | BPF_X, 5, 8, 0, 0},
+        {BPF_ALU64 | BPF_SUB | BPF_X, 5, 9, 0, 0},       // CF=1 (r8 < r9)
+        {BPF_ALU | BPF_MOV | BPF_K, 4, 0, 0, 1},
+        {BPF_JMP | BPF_JLT | BPF_X, 8, 9, 1, 0},
+        {BPF_ALU | BPF_MOV | BPF_K, 4, 0, 0, 0},         // r4 = 1 (mov dst32,0; adc dst32,0)
+        {BPF_ALU64 | BPF_ADD | BPF_X, 6, 4, 0, 0},       // r6 = 32
+
+        // General 3-insn cmovcc (r6 == 32 -> 100 else 200) + 2-insn cmov!cc (r6 != 32 -> 999)
+        {BPF_ALU64 | BPF_MOV | BPF_K, 7, 0, 0, 100},
+        {BPF_JMP | BPF_JEQ | BPF_K, 6, 0, 1, 32},
+        {BPF_ALU64 | BPF_MOV | BPF_K, 7, 0, 0, 200},     // r7 = 100
+        {BPF_JMP | BPF_JEQ | BPF_K, 6, 0, 1, 32},
+        {BPF_ALU64 | BPF_MOV | BPF_K, 7, 0, 0, 999},     // not taken -> r7 stays 100
+        {BPF_ALU64 | BPF_ADD | BPF_X, 6, 7, 0, 0},       // r6 = 132
+
+        // Branchless tail-select loop (3 iterations): jlt r1, r2, T; mov r4, 0; ja T
+        {BPF_ALU64 | BPF_MOV | BPF_K, 1, 0, 0, 3},       // counter = 3
+        {BPF_ALU64 | BPF_MOV | BPF_K, 4, 0, 0, 7},
+        // idx 28: loop body
+        {BPF_ALU64 | BPF_ADD | BPF_X, 6, 4, 0, 0},       // r6 += r4 (7, 5, 0)
+        {BPF_ALU64 | BPF_ADD | BPF_K, 1, 0, 0, -1},
+        {BPF_JMP | BPF_JEQ | BPF_K, 1, 0, 4, 0},         // exit when counter == 0 (idx 35)
+        {BPF_ALU64 | BPF_MOV | BPF_K, 4, 0, 0, 5},
+        {BPF_JMP | BPF_JGT | BPF_K, 1, 0, -5, 1},        // if counter > 1 -> keep r4=5, jump to idx 28
+        {BPF_ALU64 | BPF_MOV | BPF_K, 4, 0, 0, 0},       // else r4=0
+        {BPF_JMP | BPF_JA, 0, 0, -7, 0},                 // jump to idx 28
+
+        // idx 35: return r6 (expected: 132 + 7 + 5 + 0 = 144)
+        {BPF_ALU64 | BPF_MOV | BPF_X, 0, 6, 0, 0},
+        {BPF_JMP | BPF_EXIT, 0, 0, 0, 0},
+    };
+    auto ebpf_vm = vm::create();
+    { [[maybe_unused]] bool ok = load_program_to_vm(ebpf_vm, prog, sizeof(prog) / sizeof(prog[0])); assert(ok); }
+    uint64_t res = ebpf_vm->run(&option);
+    bool success = (res == 144);
+    print_test_result("test_jit_branchless_select_and_adc", success);
+    assert(success);
+}
+
+void test_jit_umulh_mul_pairing() {
+    std::cout << "--- Running Test: test_jit_umulh_mul_pairing ---" << std::endl;
+    // Test all three UMULH+mul orderings using known 64x64 -> 128-bit values:
+    // a = 0x100000002ULL, b = 0x300000004ULL -> a*b: hi = 3, lo = 0x0000000a00000008ULL
+    // Actually use large values with non-trivial hi & lo:
+    // a = 0x8000000000000003ULL, b = 0x8000000000000005ULL
+    // a * b = (2^63 + 3)(2^63 + 5) = 2^126 + 8*2^63 + 15 = (2^62 + 4)*2^64 + 15
+    // hi = 0x4000000000000004ULL, lo = 15.
+    const uint64_t a = 0x8000000000000003ULL;
+    const uint64_t b = 0x8000000000000005ULL;
+    const uint64_t expected_hi = 0x4000000000000004ULL;
+    const uint64_t expected_lo = 15ULL;
+    // Also test a*a = (2^63 + 3)^2 = 2^126 + 6*2^63 + 9 = (2^62 + 3)*2^64 + 9
+    const uint64_t expected_sq_hi = 0x4000000000000003ULL;
+    const uint64_t expected_sq_lo = 9ULL;
+
+    bpf_insn prog[] = {
+        {BPF_LD | BPF_IMM | BPF_DW, 6, 0, 0, (int32_t)(uint32_t)a},
+        {0, 0, 0, 0, (int32_t)(uint32_t)(a >> 32)},
+        {BPF_LD | BPF_IMM | BPF_DW, 7, 0, 0, (int32_t)(uint32_t)b},
+        {0, 0, 0, 0, (int32_t)(uint32_t)(b >> 32)},
+
+        // Forward UMULH -> ALU + setcc cl -> mul (RAX reuse across setcc cl)
+        {BPF_ALU64 | BPF_MOV | BPF_X, 1, 6, 0, 0},
+        {BPF_ALU64 | BPF_MOV | BPF_X, 2, 7, 0, 0},
+        {BPF_JMP | BPF_CALL, 0, 2, 0, BPF_FP_UMULH},     // r0 = hi
+        {BPF_ALU | BPF_MOV | BPF_K, 3, 0, 0, 1},
+        {BPF_JMP | BPF_JLT | BPF_X, 6, 7, 1, 0},
+        {BPF_ALU | BPF_MOV | BPF_K, 3, 0, 0, 0},         // r3 = 1 (preserves RAX!)
+        {BPF_ALU64 | BPF_MOV | BPF_X, 8, 6, 0, 0},
+        {BPF_ALU64 | BPF_MUL | BPF_X, 8, 7, 0, 0},       // r8 = lo (reuses RAX!)
+        {BPF_ALU64 | BPF_ADD | BPF_X, 8, 0, 0, 0},       // r8 = lo + hi
+        {BPF_ALU64 | BPF_ADD | BPF_X, 8, 3, 0, 0},       // r8 += 1
+
+        // Reverse mul -> live r5 use -> UMULH (via R11 with r5 saved in RCX)
+        {BPF_ALU64 | BPF_MOV | BPF_K, 5, 0, 0, 42},      // live r5!
+        {BPF_ALU64 | BPF_MOV | BPF_X, 1, 6, 0, 0},
+        {BPF_ALU64 | BPF_MOV | BPF_X, 2, 7, 0, 0},
+        {BPF_ALU64 | BPF_MOV | BPF_X, 3, 1, 0, 0},
+        {BPF_ALU64 | BPF_MUL | BPF_X, 3, 2, 0, 0},       // paired with UMULH below
+        {BPF_ALU64 | BPF_ADD | BPF_X, 8, 5, 0, 0},       // reads r5 (= 42) BEFORE UMULH!
+        {BPF_ALU64 | BPF_ADD | BPF_X, 8, 3, 0, 0},       // r8 += lo
+        {BPF_JMP | BPF_CALL, 0, 2, 0, BPF_FP_UMULH},     // r0 = hi (reads R11!)
+        {BPF_ALU64 | BPF_ADD | BPF_X, 8, 0, 0, 0},       // r8 += hi
+
+        // Reverse squaring mul r5, r5 -> UMULH(r1, r2) (dst == src == 5!)
+        {BPF_ALU64 | BPF_MOV | BPF_X, 1, 6, 0, 0},
+        {BPF_ALU64 | BPF_MOV | BPF_X, 2, 6, 0, 0},
+        {BPF_ALU64 | BPF_MOV | BPF_X, 5, 1, 0, 0},
+        {BPF_ALU64 | BPF_MUL | BPF_X, 5, 5, 0, 0},       // r5 = sq_lo, R11 = sq_hi
+        {BPF_ALU64 | BPF_ADD | BPF_X, 8, 5, 0, 0},       // r8 += sq_lo
+        {BPF_JMP | BPF_CALL, 0, 2, 0, BPF_FP_UMULH},     // r0 = sq_hi (reads R11!)
+        {BPF_ALU64 | BPF_ADD | BPF_X, 8, 0, 0, 0},       // r8 += sq_hi
+
+        {BPF_ALU64 | BPF_MOV | BPF_X, 0, 8, 0, 0},
+        {BPF_JMP | BPF_EXIT, 0, 0, 0, 0},
+    };
+    auto ebpf_vm = vm::create();
+    { [[maybe_unused]] bool ok = load_program_to_vm(ebpf_vm, prog, sizeof(prog) / sizeof(prog[0])); assert(ok); }
+    uint64_t res = ebpf_vm->run(&option);
+    uint64_t expected = (expected_lo + expected_hi + 1) +
+                        (42 + expected_lo + expected_hi) +
+                        (expected_sq_lo + expected_sq_hi);
+    bool success = (res == expected);
+    print_test_result("test_jit_umulh_mul_pairing", success);
+    assert(success);
+}
+
+void test_jit_coalesce_xmm_spills_and_seg_cache() {
+    std::cout << "--- Running Test: test_jit_coalesce_xmm_spills_and_seg_cache ---" << std::endl;
+    // Two separate data mappings (0x20000 and 0x21000) so the loop crosses from seg A to seg B,
+    // exercising seg_cache speculative prefetch hit, seg_cache cold reload on segment crossing,
+    // R11 cached host_slot 1, XMM private stack spill promotion (DW & W), and dead reload skip.
+    auto ebpf_vm = vm::create();
+    unsigned char* mem_a = nullptr;
+    unsigned char* mem_b = nullptr;
+    { [[maybe_unused]] bool ok = add_data_mem(*ebpf_vm, 0x20000, 4096, &mem_a); assert(ok); }
+    { [[maybe_unused]] bool ok = add_data_mem(*ebpf_vm, 0x21000, 4096, &mem_b); assert(ok); }
+    uint64_t* a64 = (uint64_t*)mem_a;
+    uint64_t* b64 = (uint64_t*)mem_b;
+    // Place 4 qwords at end of page A (0x20FE0..0x20FFF) and 4 at start of page B (0x21000..0x2101F)
+    uint64_t expected = 0;
+    for (int i = 0; i < 4; i++) {
+        a64[508 + i] = (uint64_t)(10 + i);
+        b64[i]       = (uint64_t)(100 + i);
+        expected += (uint64_t)(10 + i) + (uint64_t)(100 + i);
+    }
+
+    bpf_insn prog[] = {
+        // r1 = 0x20FE0 (arg ptr, crosses into 0x21000 on 2nd iteration), r2 = 2 iters, r0 = 0
+        {BPF_ALU64 | BPF_MOV | BPF_K, 1, 0, 0, 0x20FE0},
+        {BPF_ALU | BPF_MOV | BPF_K, 2, 0, 0, 2},
+        {BPF_ALU64 | BPF_MOV | BPF_K, 0, 0, 0, 0},
+        // Loop header (idx 3): spill r1 to [r10-8] (DW) and r2 to [r10-16] (W)
+        {BPF_STX | BPF_MEM | BPF_DW, 10, 1, -8, 0},
+        {BPF_STX | BPF_MEM | BPF_W,  10, 2, -16, 0},
+        // Coalesced reads via r1 (slot 1 -> R11 + seg_cache) and dead reload into r3
+        {BPF_LDX | BPF_MEM | BPF_DW, 4, 1, 0, 0},
+        {BPF_ALU64 | BPF_ADD | BPF_X, 0, 4, 0, 0},
+        {BPF_LDX | BPF_MEM | BPF_DW, 3, 10, -8, 0},      // dead spill reload (only used as coalesced base!)
+        {BPF_LDX | BPF_MEM | BPF_DW, 4, 3, 8, 0},
+        {BPF_ALU64 | BPF_ADD | BPF_X, 0, 4, 0, 0},
+        {BPF_LDX | BPF_MEM | BPF_DW, 4, 3, 16, 0},
+        {BPF_ALU64 | BPF_ADD | BPF_X, 0, 4, 0, 0},
+        {BPF_LDX | BPF_MEM | BPF_DW, 4, 3, 24, 0},
+        {BPF_ALU64 | BPF_ADD | BPF_X, 0, 4, 0, 0},
+        {BPF_ALU64 | BPF_MOV | BPF_K, 3, 0, 0, 0},       // kills r3 -> makes idx 7 dead!
+        // Reload r1 & r2 from XMM spills, advance ptr by 32 across segment boundary!
+        {BPF_LDX | BPF_MEM | BPF_DW, 1, 10, -8, 0},
+        {BPF_ALU64 | BPF_ADD | BPF_K, 1, 0, 0, 32},
+        {BPF_LDX | BPF_MEM | BPF_W,  2, 10, -16, 0},
+        {BPF_ALU | BPF_ADD | BPF_K,  2, 0, 0, -1},
+        {BPF_JMP32 | BPF_JNE | BPF_K, 2, 0, -17, 0},     // back to idx 3
+        {BPF_JMP | BPF_EXIT, 0, 0, 0, 0},
+    };
+    { [[maybe_unused]] bool ok = load_program_to_vm(ebpf_vm, prog, sizeof(prog) / sizeof(prog[0])); assert(ok); }
+    uint64_t res = ebpf_vm->run(&option);
+    bool success = (res == expected);
+    print_test_result("test_jit_coalesce_xmm_spills_and_seg_cache", success);
+    assert(success);
+}
+
+void test_jit_coalesce_cow_safety() {
+    std::cout << "--- Running Test: test_jit_coalesce_cow_safety ---" << std::endl;
+    // Map a writable pending-CoW segment (cow_data != nullptr). In one straight-line block,
+    // read [r1+0], write [r1+0] = 0x777, then read [r1+0] again via coalescing.
+    // Must observe 0x777 (not stale pre-CoW 0x111) and must NOT modify the original cow_data buffer.
+    auto ebpf_vm = vm::create();
+    long page_size = sysconf(_SC_PAGESIZE);
+    unsigned char* shared_buf = (unsigned char*)mmap(nullptr, page_size, PROT_READ | PROT_WRITE,
+                                                     MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    assert(shared_buf != MAP_FAILED);
+    *(uint64_t*)shared_buf = 0x111ULL;
+    *((uint64_t*)shared_buf + 1) = 0x222ULL;
+
+    auto shared_keep = std::shared_ptr<unsigned char>(shared_buf, [page_size](unsigned char* p) {
+        munmap(p, page_size);
+    });
+    memmap cow_mem;
+    cow_mem.paddr = 0x30000;
+    cow_mem.size = (size_t)page_size;
+    cow_mem.set_data(shared_buf, (size_t)page_size, false);
+    cow_mem.cow_data = shared_keep;
+    cow_mem.flags = PF_R | PF_W;
+    ebpf_vm->addmem(std::move(cow_mem));
+
+    bpf_insn prog[] = {
+        {BPF_ALU64 | BPF_MOV | BPF_K, 1, 0, 0, 0x30000},
+        {BPF_LDX | BPF_MEM | BPF_DW, 2, 1, 0, 0},        // r2 = 0x111
+        {BPF_ALU64 | BPF_MOV | BPF_K, 3, 0, 0, 0x777},
+        {BPF_STX | BPF_MEM | BPF_DW, 1, 3, 0, 0},        // triggers CoW!
+        {BPF_LDX | BPF_MEM | BPF_DW, 4, 1, 0, 0},        // must read 0x777 (not 0x111!)
+        {BPF_LDX | BPF_MEM | BPF_DW, 5, 1, 8, 0},        // must read 0x222
+        {BPF_ALU64 | BPF_MOV | BPF_X, 0, 2, 0, 0},
+        {BPF_ALU64 | BPF_ADD | BPF_X, 0, 4, 0, 0},
+        {BPF_ALU64 | BPF_ADD | BPF_X, 0, 5, 0, 0},       // expected: 0x111 + 0x777 + 0x222 = 0xAAA
+        {BPF_JMP | BPF_EXIT, 0, 0, 0, 0},
+    };
+    { [[maybe_unused]] bool ok = load_program_to_vm(ebpf_vm, prog, sizeof(prog) / sizeof(prog[0])); assert(ok); }
+    uint64_t res = ebpf_vm->run(&option);
+    bool success = (res == (0x111ULL + 0x777ULL + 0x222ULL)) && (*(uint64_t*)shared_buf == 0x111ULL);
+    print_test_result("test_jit_coalesce_cow_safety", success);
+    assert(success);
+}
+
+void test_jit_xmm_spill_deopt_preserves_stack() {
+    std::cout << "--- Running Test: test_jit_xmm_spill_deopt_preserves_stack ---" << std::endl;
+    // Mid-function fragment after a call promotes [r10-16] to XMM (written only on an untaken
+    // branch), while the taken path exits via an out-of-span backward deopt jump. The deopt
+    // flush must not clobber the pre-existing guest stack slot value.
+    auto ebpf_vm = vm::create();
+    constexpr uint64_t kSentinel = 0x1122334455667788ULL;
+    constexpr uint64_t kIters = 120;
+    bpf_insn prog[] = {
+        {BPF_LD | BPF_IMM | BPF_DW, 1, 0, 0, (int32_t)(kSentinel & 0xFFFFFFFFULL)},
+        {0, 0, 0, 0, (int32_t)(kSentinel >> 32)},
+        {BPF_STX | BPF_MEM | BPF_DW, 10, 1, -16, 0},
+        {BPF_ALU64 | BPF_MOV | BPF_K, 6, 0, 0, (int32_t)kIters},
+        {BPF_ALU64 | BPF_MOV | BPF_K, 7, 0, 0, 0},
+        // idx 5 (L): read pre-existing [r10-16]
+        {BPF_LDX | BPF_MEM | BPF_DW, 8, 10, -16, 0},
+        {BPF_JMP | BPF_JEQ | BPF_K, 6, 0, 8, 0},          // -> idx 15 (done)
+        {BPF_ALU64 | BPF_ADD | BPF_X, 7, 8, 0, 0},
+        {BPF_JMP | BPF_CALL, 0, 1, 0, 8},                 // call idx 17 (helper)
+        // idx 9 (R): mid-function leaf fragment starts here
+        {BPF_JMP | BPF_JNE | BPF_K, 0, 0, 2, 0},          // -> idx 12 (err)
+        {BPF_ALU64 | BPF_ADD | BPF_K, 6, 0, 0, -1},
+        {BPF_JMP | BPF_JA, 0, 0, -7, 0},                  // out-of-span deopt -> idx 5 (L)
+        // idx 12 (err): writes and reads [r10-16] so fragment R promotes it to XMM
+        {BPF_STX | BPF_MEM | BPF_DW, 10, 0, -16, 0},
+        {BPF_LDX | BPF_MEM | BPF_DW, 0, 10, -16, 0},
+        {BPF_JMP | BPF_EXIT, 0, 0, 0, 0},
+        // idx 15 (done)
+        {BPF_ALU64 | BPF_MOV | BPF_X, 0, 7, 0, 0},
+        {BPF_JMP | BPF_EXIT, 0, 0, 0, 0},
+        // idx 17 (helper): returns 0
+        {BPF_ALU64 | BPF_MOV | BPF_K, 0, 0, 0, 0},
+        {BPF_JMP | BPF_EXIT, 0, 0, 0, 0},
+    };
+    { [[maybe_unused]] bool ok = load_program_to_vm(ebpf_vm, prog, sizeof(prog) / sizeof(prog[0])); assert(ok); }
+    uint64_t res = ebpf_vm->run(&option);
+    uint64_t expected = kIters * kSentinel;
+    bool success = (res == expected);
+    print_test_result("test_jit_xmm_spill_deopt_preserves_stack", success);
+    assert(success);
+}
+
+void test_jit_review_regressions() {
+    std::cout << "--- Running Test: test_jit_review_regressions ---" << std::endl;
+    bool success = true;
+
+    // 3-insn select where i2 reads rd (mov64 r3, r4; jeq r1, r2, +1; mov32 r3, r3):
+    // when branch is not taken, i2 must zero-extend the new r3 (= r4), not old r3.
+    {
+        auto ebpf_vm = vm::create();
+        bpf_insn prog[] = {
+            {BPF_ALU64 | BPF_MOV | BPF_K, 1, 0, 0, 1},
+            {BPF_ALU64 | BPF_MOV | BPF_K, 2, 0, 0, 2},
+            {BPF_ALU64 | BPF_MOV | BPF_K, 3, 0, 0, 0x777},
+            {BPF_LD | BPF_IMM | BPF_DW, 4, 0, 0, 0x12345678},
+            {0, 0, 0, 0, 0x00000005},
+            {BPF_ALU64 | BPF_MOV | BPF_X, 3, 4, 0, 0},
+            {BPF_JMP | BPF_JEQ | BPF_X, 1, 2, 1, 0},
+            {BPF_ALU | BPF_MOV | BPF_X, 3, 3, 0, 0},          // zero-extends r3 (= r4) to 0x12345678
+            {BPF_ALU64 | BPF_MOV | BPF_X, 0, 3, 0, 0},
+            {BPF_JMP | BPF_EXIT, 0, 0, 0, 0},
+        };
+        { [[maybe_unused]] bool ok = load_program_to_vm(ebpf_vm, prog, sizeof(prog) / sizeof(prog[0])); assert(ok); }
+        uint64_t res = ebpf_vm->run(&option);
+        success &= (res == 0x12345678ULL);
+    }
+
+    // 32-bit no-op ALU (add32 r1, 0) modifies upper 32 bits and must invalidate umulh_valid_.
+    {
+        auto ebpf_vm = vm::create();
+        bpf_insn prog[] = {
+            {BPF_LD | BPF_IMM | BPF_DW, 1, 0, 0, 2},
+            {0, 0, 0, 0, 1},                                  // r1 = 0x100000002
+            {BPF_LD | BPF_IMM | BPF_DW, 2, 0, 0, 4},
+            {0, 0, 0, 0, 3},                                  // r2 = 0x300000004
+            {BPF_JMP | BPF_CALL, 0, 2, 0, BPF_FP_UMULH},
+            {BPF_ALU | BPF_ADD | BPF_K, 1, 0, 0, 0},          // zero-extends r1 to 2
+            {BPF_ALU64 | BPF_MUL | BPF_X, 1, 2, 0, 0},        // must be 2 * 0x300000004 = 0x600000008
+            {BPF_ALU64 | BPF_MOV | BPF_X, 0, 1, 0, 0},
+            {BPF_JMP | BPF_EXIT, 0, 0, 0, 0},
+        };
+        { [[maybe_unused]] bool ok = load_program_to_vm(ebpf_vm, prog, sizeof(prog) / sizeof(prog[0])); assert(ok); }
+        uint64_t res = ebpf_vm->run(&option);
+        success &= (res == 0x600000008ULL);
+    }
+
+    // Mid-function OSR loop where r6 = r10 - 8 escaped before the loop:
+    // OSR compilation at the loop header must not treat [r10-8] as unaliased private spill.
+    {
+        auto ebpf_vm = vm::create();
+        bpf_insn prog[] = {
+            {BPF_ALU64 | BPF_MOV | BPF_X, 6, 10, 0, 0},
+            {BPF_ALU64 | BPF_ADD | BPF_K, 6, 0, 0, -8},       // r6 = &x ([r10-8]) before loop
+            {BPF_ALU64 | BPF_MOV | BPF_K, 1, 0, 0, 0},
+            {BPF_STX | BPF_MEM | BPF_DW, 10, 1, -8, 0},       // x = 0
+            {BPF_ALU64 | BPF_MOV | BPF_K, 7, 0, 0, 0},        // sum = 0
+            {BPF_ALU64 | BPF_MOV | BPF_K, 8, 0, 0, 1},        // i = 1
+            // idx 6: loop header (OSR target at iter 100 under default JIT_THRESHOLD)
+            {BPF_STX | BPF_MEM | BPF_DW, 6, 8, 0, 0},         // *p = i
+            {BPF_LDX | BPF_MEM | BPF_DW, 2, 10, -8, 0},       // r2 = x (must read i, not stale XMM!)
+            {BPF_ALU64 | BPF_ADD | BPF_X, 7, 2, 0, 0},        // sum += r2
+            {BPF_ALU64 | BPF_ADD | BPF_K, 2, 0, 0, 1000},
+            {BPF_STX | BPF_MEM | BPF_DW, 10, 2, -8, 0},       // x = i + 1000 (creates R+W on [r10-8])
+            {BPF_ALU64 | BPF_ADD | BPF_K, 8, 0, 0, 1},
+            {BPF_JMP | BPF_JLE | BPF_K, 8, 0, -7, 200},       // while (i <= 200) goto idx 6
+            {BPF_ALU64 | BPF_MOV | BPF_X, 0, 7, 0, 0},
+            {BPF_JMP | BPF_EXIT, 0, 0, 0, 0},
+        };
+        { [[maybe_unused]] bool ok = load_program_to_vm(ebpf_vm, prog, sizeof(prog) / sizeof(prog[0])); assert(ok); }
+        uint64_t res = ebpf_vm->run(&option);
+        success &= (res == 200ULL * 201ULL / 2ULL);
+    }
+
+    // Non-r10 store aliasing [r10-8] must invalidate stack_vids so mul_plan_ does not reuse stale hi.
+    {
+        auto ebpf_vm = vm::create();
+        uint64_t a = (1ULL << 63) + 3ULL;
+        uint64_t b = (1ULL << 63) + 5ULL;
+        uint64_t c = (1ULL << 63) + 9ULL;
+        uint64_t expected_hi = (uint64_t)(((__uint128_t)c * (__uint128_t)b) >> 64);
+        bpf_insn prog[] = {
+            {BPF_LD | BPF_IMM | BPF_DW, 6, 0, 0, (int32_t)(uint32_t)a},
+            {0, 0, 0, 0, (int32_t)(uint32_t)(a >> 32)},
+            {BPF_LD | BPF_IMM | BPF_DW, 8, 0, 0, (int32_t)(uint32_t)b},
+            {0, 0, 0, 0, (int32_t)(uint32_t)(b >> 32)},
+            {BPF_LD | BPF_IMM | BPF_DW, 9, 0, 0, (int32_t)(uint32_t)c},
+            {0, 0, 0, 0, (int32_t)(uint32_t)(c >> 32)},
+            {BPF_ALU64 | BPF_MOV | BPF_X, 3, 10, 0, 0},
+            {BPF_ALU64 | BPF_ADD | BPF_K, 3, 0, 0, -8},       // r3 = r10 - 8 (r10_escapes = true)
+            {BPF_STX | BPF_MEM | BPF_DW, 10, 6, -8, 0},       // [r10-8] = a
+            {BPF_LDX | BPF_MEM | BPF_DW, 4, 3, 0, 0},         // coalesce r3 (mode 1)
+            {BPF_ALU64 | BPF_MOV | BPF_X, 7, 6, 0, 0},
+            {BPF_ALU64 | BPF_MUL | BPF_X, 7, 8, 0, 0},        // mul a * b
+            {BPF_STX | BPF_MEM | BPF_DW, 3, 9, 0, 0},         // overwrite [r10-8] = c via r3 (mode 2)!
+            {BPF_LDX | BPF_MEM | BPF_DW, 1, 10, -8, 0},       // r1 = c (must NOT keep vid(a)!)
+            {BPF_ALU64 | BPF_MOV | BPF_X, 2, 8, 0, 0},
+            {BPF_JMP | BPF_CALL, 0, 2, 0, BPF_FP_UMULH},      // must compute umulh(c, b)!
+            {BPF_JMP | BPF_EXIT, 0, 0, 0, 0},
+        };
+        { [[maybe_unused]] bool ok = load_program_to_vm(ebpf_vm, prog, sizeof(prog) / sizeof(prog[0])); assert(ok); }
+        uint64_t res = ebpf_vm->run(&option);
+        success &= (res == expected_hi);
+    }
+
+    // Adversarial false-positive FRAME_SLOT_MAGIC (mov r1, 0x6270766D) right before an OSR
+    // loop header where r6 = r10 - 8 escaped before the loop: runtime overlap check must
+    // still catch the alias and never return stale XMM values.
+    {
+        auto ebpf_vm = vm::create();
+        bpf_insn prog[] = {
+            {BPF_ALU64 | BPF_MOV | BPF_X, 6, 10, 0, 0},
+            {BPF_ALU64 | BPF_ADD | BPF_K, 6, 0, 0, -8},       // r6 = r10 - 8
+            {BPF_ALU64 | BPF_MOV | BPF_K, 1, 0, 0, 0},
+            {BPF_STX | BPF_MEM | BPF_DW, 10, 1, -8, 0},
+            {BPF_ALU64 | BPF_MOV | BPF_K, 7, 0, 0, 0},
+            {BPF_ALU64 | BPF_MOV | BPF_K, 8, 0, 0, 1},
+            {BPF_ALU | BPF_MOV | BPF_K, 1, 0, 0, 0x6270766D}, // fake FRAME_SLOT_MAGIC before loop!
+            // idx 7: loop header (entry_pc - 8 has upper32 == FRAME_SLOT_MAGIC)
+            {BPF_STX | BPF_MEM | BPF_DW, 6, 8, 0, 0},         // *r6 = i (aliases [r10-8]!)
+            {BPF_LDX | BPF_MEM | BPF_DW, 2, 10, -8, 0},       // must read i, not stale XMM!
+            {BPF_ALU64 | BPF_ADD | BPF_X, 7, 2, 0, 0},
+            {BPF_ALU64 | BPF_ADD | BPF_K, 2, 0, 0, 1000},
+            {BPF_STX | BPF_MEM | BPF_DW, 10, 2, -8, 0},
+            {BPF_ALU64 | BPF_ADD | BPF_K, 8, 0, 0, 1},
+            {BPF_JMP | BPF_JLE | BPF_K, 8, 0, -7, 200},       // back to idx 7
+            {BPF_ALU64 | BPF_MOV | BPF_X, 0, 7, 0, 0},
+            {BPF_JMP | BPF_EXIT, 0, 0, 0, 0},
+        };
+        { [[maybe_unused]] bool ok = load_program_to_vm(ebpf_vm, prog, sizeof(prog) / sizeof(prog[0])); assert(ok); }
+        uint64_t res = ebpf_vm->run(&option);
+        success &= (res == 200ULL * 201ULL / 2ULL);
+    }
+
+    print_test_result("test_jit_review_regressions", success);
+    assert(success);
+}
+
 int main() {
     std::cout << "Starting eBPF VM Tests..." << std::endl;
     setenv("BPF_TEST_NO_CLEAN_MMAP", "1", 1);
@@ -2038,6 +2451,14 @@ int main() {
     test_ldx_stx_segment_end_rejected();
     test_load_elf_filesz_overflow_rejected();
     test_reg_index_oob_rejected();
+
+    // JIT 优化回归（分支消除/ADC融合/UMULH配对/合并+XMM溢出+段缓存/CoW安全）
+    test_jit_branchless_select_and_adc();
+    test_jit_umulh_mul_pairing();
+    test_jit_coalesce_xmm_spills_and_seg_cache();
+    test_jit_coalesce_cow_safety();
+    test_jit_xmm_spill_deopt_preserves_stack();
+    test_jit_review_regressions();
 
     std::cout << "All eBPF VM Tests completed." << std::endl;
     return 0;

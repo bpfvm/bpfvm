@@ -557,56 +557,34 @@ MemAccessContext AArch64Emitter::begin_mem_access(uint8_t base_reg, int16_t offs
     if (offset != 0) add_imm(X0, X0, offset, true);
 
     // X15 = TLB entry pointer = vm_ptr + off_tlb + tlb_index(addr) * sizeof(TlbEntry)
-    // tlb_index = ((addr>>12) ^ (addr>>20)) & (TLB_SIZE-1)
-    lsr_imm(X1, X0, 20, true);          // X1 = addr>>20
+    // tlb_index = (addr>>12) & (TLB_SIZE-1)
     lsr_imm(X15, X0, 12, true);         // X15 = addr>>12
-    eor_reg(X15, X15, X1, true);        // X15 = (addr>>12) ^ (addr>>20)
     and_imm(X15, X15, TLB_SIZE - 1, true);
     lsl_imm(X15, X15, __builtin_ctz(sizeof(TlbEntry)), true);
     add_reg(X15, X15, X28, true);
     add_imm(X15, X15, (int64_t)off_tlb_, true);
 
     constexpr int32_t off_gb = (int32_t)offsetof(TlbEntry, guest_base);
-    constexpr int32_t off_ge = (int32_t)offsetof(TlbEntry, guest_end);
-    constexpr int32_t off_hb = (int32_t)offsetof(TlbEntry, host_base);
-    constexpr int32_t off_fl = (int32_t)offsetof(TlbEntry, flags);
-    constexpr int32_t off_cw = (int32_t)offsetof(TlbEntry, cow);
+    int32_t off_lim = is_write ? (int32_t)offsetof(TlbEntry, limit_w)
+                               : (int32_t)offsetof(TlbEntry, limit_r);
+    constexpr int32_t off_hd = (int32_t)offsetof(TlbEntry, host_delta);
 
-    // Bounds check: addr >= guest_base
+    // Single-branch bounds + write/cow check: off = addr - guest_base; off < limit
     ldr_imm(X1, X15, off_gb, true);
-    cmp_reg(X0, X1, true);
-    ctx.miss_jumps.push_back(size());
-    emit_insn(0x54000000u | ARMCond::CC); // B.cc (addr < base -> slow)
-
-    // Bounds check: addr + size <= guest_end
-    add_imm(X2, X0, access_size, true);
-    // 回绕检查：addr+size 溢出 2^64 时 X2 反而变小，仅凭范围比较会误判命中
-    cmp_reg(X2, X0, true);
-    ctx.miss_jumps.push_back(size());
-    emit_insn(0x54000000u | ARMCond::CC); // B.cc (end < addr -> slow)
-    ldr_imm(X1, X15, off_ge, true);
+    sub_reg(X2, X0, X1, true);          // X2 = addr - guest_base
+    ldr_imm(X1, X15, off_lim, true);
     cmp_reg(X2, X1, true);
     ctx.miss_jumps.push_back(size());
-    emit_insn(0x54000000u | ARMCond::HI); // B.hi (end > guest_end -> slow)
-
-    if (is_write) {
-        // flags & PF_W
-        ldr_imm(X1, X15, off_fl, false); // W load
-        mov_imm(X2, 2, false);            // PF_W = 0x2
-        tst_reg(X1, X2, false);
+    emit_insn(0x54000000u | ARMCond::CS); // B.hs (off >= limit -> slow)
+    if (access_size > 8) {
+        add_imm(X2, X2, access_size - 8, true);
+        cmp_reg(X2, X1, true);
         ctx.miss_jumps.push_back(size());
-        emit_insn(0x54000000u | ARMCond::EQ); // B.eq -> slow
-
-        // !cow
-        ldrb(X1, X15, off_cw);
-        ctx.miss_jumps.push_back(size());
-        cbnz(X1, true);
+        emit_insn(0x54000000u | ARMCond::CS); // B.hs -> slow
     }
 
-    // TLB hit: host_ptr = host_base + (addr - guest_base)
-    ldr_imm(X1, X15, off_gb, true);
-    sub_reg(X0, X0, X1, true);
-    ldr_imm(X1, X15, off_hb, true);
+    // TLB hit: host_ptr = addr + host_delta
+    ldr_imm(X1, X15, off_hd, true);
     add_reg(X0, X0, X1, true);
 
     // JMP .done

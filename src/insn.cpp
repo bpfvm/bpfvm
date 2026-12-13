@@ -249,19 +249,15 @@ ElfLoadInfo vm::load_elf(int fd, const char* elf_file_path, const std::map<std::
 uint64_t vm::frame_size_of(uint64_t callee_entry) {
     if(callee_entry < 8) return options.stack_limit;
     uint64_t slot_addr = callee_entry - 8;
-    uint64_t* slot = (uint64_t*)mmu(slot_addr, sizeof(uint64_t));
-    if(!slot) {
-        return options.stack_limit;
+    uint64_t v = 0;
+    {
+        std::lock_guard<std::mutex> lock(*maps_mutex);
+        auto it = find_map_locked(slot_addr, sizeof(uint64_t));
+        if(it == maps->end() || !(it->flags & PF_X) || callee_entry >= it->paddr + it->size) {
+            return options.stack_limit;
+        }
+        memcpy(&v, it->data.get() + (slot_addr - it->paddr), sizeof(v));
     }
-    const TlbEntry& e = tlb[tlb_index(slot_addr)];
-    if(callee_entry >= e.guest_end) {
-        //不在同一个段的肯定不是合法的槽
-        return options.stack_limit;
-    }
-    if(!(e.flags & PF_X)) {
-        return options.stack_limit;
-    }
-    uint64_t v = *slot;
     if((v >> 32) != FRAME_SLOT_MAGIC || (v & FRAME_SLOT_SIZE_MASK) == FRAME_SLOT_FALLBACK) {
         return options.stack_limit;
     }
@@ -277,7 +273,8 @@ bool vm::push_frame(uint64_t return_addr, uint64_t callee_entry, bool is_signal,
     //   [r10 - 帧大小, r10]，alloca 区在其下 [r10 - total_len, r10 - 帧大小]。
     uint64_t* cur_frame = (uint64_t*)mmu(r(10), sizeof(uint64_t));
     uint64_t caller_total_len = cur_frame ? frame_total_len(cur_frame[0]) : 0;
-    if(r(10) - caller_total_len - frame_size < STACK_BASE) {
+    uint64_t needed = caller_total_len + frame_size;
+    if(r(10) < needed || r(10) - needed < STACK_BASE) {
         log_mem_violation("stack overflow", r(10));
         return false;
     }
@@ -1362,20 +1359,47 @@ bool vm::unmap(uint64_t addr) {
 }
 
 void vm::flush_tlb() {
-    memset(tlb, 0, sizeof(tlb));
+    // Only zero validity bounds (stack_limit_w / limit_r / limit_w); keep host_delta
+    // intact so a sibling thread racing in-flight during fork() cannot read delta=0
+    // after passing the limit check (old host pages stay mapped via cow_data).
+    __atomic_store_n(&stack_limit_w, 0ULL, __ATOMIC_RELEASE);
+    for(auto& e : tlb) {
+        __atomic_store_n(&e.limit_r, 0ULL, __ATOMIC_RELEASE);
+        __atomic_store_n(&e.limit_w, 0ULL, __ATOMIC_RELEASE);
+    }
 }
 
 void vm::clear_jit_cache() {
     if(jit) jit->clear();
 }
 
+void vm::fill_tlb_entry(TlbEntry& dst, const memmap& m) {
+    // Pending-CoW writable segments leave limit_r=0 so coalesced read caches can
+    // never observe a stale pre-CoW host page if a later write in the same block triggers CoW.
+    bool pending_cow_w = ((m.flags & PF_W) && m.cow_data);
+    uint64_t lr = (m.size >= 8 && !pending_cow_w) ? (m.size - 7) : 0;
+    uint64_t lw = ((m.flags & PF_W) && !m.cow_data && m.size >= 8) ? (m.size - 7) : 0;
+    int64_t delta = (int64_t)(uintptr_t)m.data.get() - (int64_t)m.paddr;
+    __atomic_store_n(&dst.limit_r, 0ULL, __ATOMIC_RELAXED);
+    __atomic_store_n(&dst.limit_w, 0ULL, __ATOMIC_RELAXED);
+    dst.guest_base = m.paddr;
+    dst.host_delta = delta;
+    __atomic_store_n(&dst.limit_r, lr, __ATOMIC_RELEASE);
+    __atomic_store_n(&dst.limit_w, lw, __ATOMIC_RELEASE);
+    if(m.paddr == STACK_BASE && m.size == STACK_SIZE && (m.flags & PF_W) && !m.cow_data) {
+        stack_host_delta = delta;
+        __atomic_store_n(&stack_limit_w, (uint64_t)(STACK_SIZE - 7), __ATOMIC_RELEASE);
+    }
+}
+
 void* vm::mmu(uint64_t addr, size_t size) {
-    uint64_t end = addr + size;
-    if(end < addr) return nullptr; // overflow
-    // TLB fast path
+    // TLB fast path: off = addr - guest_base; limit_r = map.size - 7 (0 if invalid).
     auto& entry = tlb[tlb_index(addr)];
-    if(addr >= entry.guest_base && end <= entry.guest_end) {
-        return entry.host_base + (addr - entry.guest_base);
+    uint64_t lr = __atomic_load_n(&entry.limit_r, __ATOMIC_ACQUIRE);
+    uint64_t off = addr - entry.guest_base;
+    if(size <= 8 ? (off < lr)
+                 : (off < lr && size <= (lr - off) + 7)) {
+        return (void*)(uintptr_t)(addr + (uint64_t)entry.host_delta);
     }
     return mmu_slow(addr, size);
 }
@@ -1394,24 +1418,33 @@ std::vector<memmap>::iterator vm::find_map_locked(uint64_t addr, size_t size) {
     return maps->end();
 }
 
-void* vm::mmu_slow(uint64_t addr, size_t size) {
+void* vm::mmu_slow_impl(uint64_t addr, size_t size, bool require_stable) {
     auto& entry = tlb[tlb_index(addr)];
     std::lock_guard<std::mutex> lock(*maps_mutex);
     auto it = find_map_locked(addr, size);
     if(it == maps->end()) return nullptr;
     const auto& map = *it;
-    entry = {map.paddr, map.paddr + map.size, map.data.get(), map.flags, !!map.cow_data};
+    if(require_stable && (map.flags & PF_W) && map.cow_data) return nullptr;
+    fill_tlb_entry(entry, map);
     return map.data.get() + (addr - map.paddr);
 }
 
+void* vm::mmu_slow(uint64_t addr, size_t size) {
+    return mmu_slow_impl(addr, size, false);
+}
+
+void* vm::mmu_stable_slow(uint64_t addr, size_t size) {
+    return mmu_slow_impl(addr, size, true);
+}
+
 void* vm::mmu_w(uint64_t addr, size_t size) {
-    uint64_t end = addr + size;
-    if(end < addr) return nullptr; // overflow
     // TLB fast path (only when writable and no CoW pending)
     auto& entry = tlb[tlb_index(addr)];
-    if(addr >= entry.guest_base && end <= entry.guest_end
-       && (entry.flags & PF_W) && !entry.cow) {
-        return entry.host_base + (addr - entry.guest_base);
+    uint64_t lw = __atomic_load_n(&entry.limit_w, __ATOMIC_ACQUIRE);
+    uint64_t off = addr - entry.guest_base;
+    if(size <= 8 ? (off < lw)
+                 : (off < lw && size <= (lw - off) + 7)) {
+        return (void*)(uintptr_t)(addr + (uint64_t)entry.host_delta);
     }
     return mmu_w_slow(addr, size);
 }
@@ -1457,7 +1490,7 @@ void* vm::mmu_w_slow(uint64_t addr, size_t size) {
         flush_tlb();
     }
     // Fill TLB after CoW is resolved
-    entry = {map.paddr, map.paddr + map.size, map.data.get(), map.flags, !!map.cow_data};
+    fill_tlb_entry(entry, map);
     return map.data.get() + (addr - map.paddr);
 }
 

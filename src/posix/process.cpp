@@ -369,7 +369,12 @@ int64_t PosixSyscall::do_clone(vm* v) {
          * CLONE_THREAD 不改 maps，无需此步。 */
         std::lock_guard<std::mutex> tlock(tg->mtx);
         for(auto& weak : tg->threads) {
-            if(auto t = weak.lock()) t->flush_tlb();
+            if(auto t = weak.lock()) {
+                t->flush_tlb();
+                if(t.get() != v) {
+                    t->set_flags(vm::VM_JIT_ABORT);
+                }
+            }
         }
     }
 

@@ -37,6 +37,10 @@ template<typename EmitterT>
 const size_t JitCompiler<EmitterT>::off_stack_limit_    = offsetof(vm, options) + offsetof(vmOptions, stack_limit);
 template<typename EmitterT>
 const size_t JitCompiler<EmitterT>::off_scratch_        = offsetof(vm, jit_scratch);
+template<typename EmitterT>
+const size_t JitCompiler<EmitterT>::off_stack_limit_w_  = offsetof(vm, stack_limit_w);
+template<typename EmitterT>
+const size_t JitCompiler<EmitterT>::off_stack_host_delta_ = offsetof(vm, stack_host_delta);
 #pragma GCC diagnostic pop
 
 template<typename EmitterT>
@@ -60,6 +64,7 @@ JitCompiler<EmitterT>::JitCompiler() {
     helpers_.resolve_and_cache = (void*)&helper_resolve_and_cache;
     helpers_.mmu              = (void*)&helper_mmu;
     helpers_.mmu_w            = (void*)&helper_mmu_w;
+    helpers_.mmu_stable       = (void*)&helper_mmu_stable;
 }
 
 template<typename EmitterT>
@@ -208,6 +213,11 @@ void* JitCompiler<EmitterT>::helper_mmu(vm* v, uint64_t addr, uint64_t size) {
 template<typename EmitterT>
 void* JitCompiler<EmitterT>::helper_mmu_w(vm* v, uint64_t addr, uint64_t size) {
     return v->mmu_w_slow(addr, (size_t)size);
+}
+
+template<typename EmitterT>
+void* JitCompiler<EmitterT>::helper_mmu_stable(vm* v, uint64_t addr, uint64_t size) {
+    return v->mmu_stable_slow(addr, (size_t)size);
 }
 
 // resolve_call — 由 helper_resolve_and_cache（cache miss 慢路径）调用，返回 callee 的
@@ -606,11 +616,14 @@ JitEntry* JitCompiler<EmitterT>::compile(vm* v, uint64_t gpa) {
     uint64_t entry_gpa = gpa;
 
     const bpf_insn* seg_end = nullptr;
-    for (auto& m : *v->maps) {
-        if (entry_gpa >= m.paddr && entry_gpa < m.paddr + m.size) {
-            size_t bytes_remaining = m.size - (size_t)(entry_gpa - m.paddr);
-            seg_end = entry_pc + bytes_remaining / sizeof(bpf_insn);
-            break;
+    {
+        std::lock_guard<std::mutex> lock(*v->maps_mutex);
+        for (auto& m : *v->maps) {
+            if (entry_gpa >= m.paddr && entry_gpa < m.paddr + m.size) {
+                size_t bytes_remaining = m.size - (size_t)(entry_gpa - m.paddr);
+                seg_end = entry_pc + bytes_remaining / sizeof(bpf_insn);
+                break;
+            }
         }
     }
     if (!seg_end) return nullptr;
@@ -666,7 +679,8 @@ JitEntry* JitCompiler<EmitterT>::compile(vm* v, uint64_t gpa) {
     // Set up emitter（成员复用，容量跨编译保留）
     EmitterT& e = work_emitter_;
     e.reset();
-    e.set_vm_offsets(off_reg_, off_pc_, off_flags_, off_tlb_, off_stack_limit_, off_scratch_);
+    e.set_vm_offsets(off_reg_, off_pc_, off_flags_, off_tlb_, off_stack_limit_, off_scratch_,
+                     off_stack_limit_w_, off_stack_host_delta_);
     if(debug_enabled_ || v->options.insn_limit != 0) {
         e.set_budget(off_insn_count_, off_insn_limit_, v->options.insn_limit != 0);
     }
@@ -679,18 +693,49 @@ JitEntry* JitCompiler<EmitterT>::compile(vm* v, uint64_t gpa) {
     std::vector<size_t> ic_cache_offs;     // 间接调用 IC 槽地址占位
     std::vector<uint32_t> pc_offsets(num_insns, UINT32_MAX);
 
+    // Precompute incoming branch counts for peephole fusion and intra-block coalescing.
+    std::vector<uint32_t> branch_in_count(num_insns, 0);
+    branch_in_count[0] = 1;
+    for (int i = 0; i < num_insns; i++) {
+        if (!reachable[i]) continue;
+        const bpf_insn* insn = entry_pc + i;
+        if (insn->dst_reg > 10 || insn->src_reg > 10) {
+            mark_failed(i, "reg-num");
+            return nullptr;
+        }
+        if (back_edge_targets[i]) {
+            branch_in_count[i]++;
+        }
+        uint8_t cls = insn->code & 0x07;
+        uint8_t op = insn->code & 0xf0;
+        if (cls == BPF_LD && (insn->code & 0xe0) == BPF_IMM && (insn->code & 0x18) == BPF_DW) {
+            i++;
+            continue;
+        }
+        if (cls == BPF_JMP) {
+            if (op == BPF_JA || (op != BPF_CALL && op != BPF_EXIT)) {
+                int64_t tgt = (int64_t)i + 1 + insn->off;
+                if (tgt >= 0 && tgt < num_insns) {
+                    branch_in_count[(size_t)tgt]++;
+                }
+            }
+        } else if (cls == BPF_JMP32) {
+            int64_t tgt = (int64_t)i + 1 + ((op == BPF_JA) ? (int64_t)insn->imm : (int64_t)insn->off);
+            if (tgt >= 0 && tgt < num_insns) {
+                branch_in_count[(size_t)tgt]++;
+            }
+        }
+    }
+
     auto t_emit0 = std::chrono::high_resolution_clock::now();
+    e.prepare_coalescing(entry_pc, entry_gpa, num_insns, reachable, branch_in_count);
     size_t flush_and_exit_offset = e.emit_prologue();
+    e.emit_entry_hoists();
 
     int compiled_count = 0;
     for (int i = 0; i < num_insns; i++) {
         if (!reachable[i]) continue;
         pc_offsets[i] = (uint32_t)e.size();
-
-        if (entry_pc[i].dst_reg > 10 || entry_pc[i].src_reg > 10) {
-            mark_failed(i, "reg-num");
-            return nullptr;
-        }
 
         // Safepoint at back-edge targets (loop headers)
         if (back_edge_targets[i]) {
@@ -700,6 +745,15 @@ JitEntry* JitCompiler<EmitterT>::compile(vm* v, uint64_t gpa) {
             e.emit_safepoint(loop_body_sizes[i], insn_gpa);
         }
 
+        e.on_bpf_insn(i);
+
+        int fused = e.try_emit_peephole(entry_pc, i, num_insns, placeholders);
+        if (fused > 0) {
+            compiled_count += fused;
+            i += fused - 1;
+            continue;
+        }
+
         if (!emit_instruction(e, entry_pc, entry_gpa, i, num_insns,
                               placeholders, abort_patches, call_cache_offs, ic_cache_offs,
                               compiled_count, v)) {
@@ -707,6 +761,7 @@ JitEntry* JitCompiler<EmitterT>::compile(vm* v, uint64_t gpa) {
             return nullptr;
         }
     }
+    e.emit_cold_stubs(abort_patches);
     if (debug_enabled_) stats.emit_ns += ns_since(t_emit0);
 
     if (compiled_count == 0) {

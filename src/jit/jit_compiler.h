@@ -33,7 +33,7 @@ concept JitEmitter = requires(T& e, const bpf_insn* insn, int idx,
                               const HelperTable& helpers,
                               const bpf_insn* entry_pc) {
     // VM state setup
-    e.set_vm_offsets(0u, 0u, 0u, 0u, 0u, 0u);
+    e.set_vm_offsets(0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u);
     e.set_budget(0u, 0u, false);
     e.set_helpers(helpers);
 
@@ -107,6 +107,8 @@ private:
     static const size_t off_insn_limit_;
     static const size_t off_stack_limit_;
     static const size_t off_scratch_;
+    static const size_t off_stack_limit_w_;
+    static const size_t off_stack_host_delta_;
 
     // 已编译/已失败入口的登记表。热点计数不在此表（见 hot_counters_）：被探测
     // pc 是十万量级（python 启动 ~17 万），JitEntry ~120B/条放表里内存与 rehash
@@ -175,6 +177,7 @@ private:
     static void* helper_resolve_and_cache(vm* v, uint64_t callee_gpa, uint64_t* slot);
     static void* helper_mmu(vm* v, uint64_t addr, uint64_t size);
     static void* helper_mmu_w(vm* v, uint64_t addr, uint64_t size);
+    static void* helper_mmu_stable(vm* v, uint64_t addr, uint64_t size);
 
     // Pre-scan: discover all reachable BPF instructions via BFS（结果写入复用向量）。
     void discover_reachable(const bpf_insn* start, int seg_limit,
