@@ -323,6 +323,7 @@ public:
     int64_t do_exit(vm* v);
     int64_t do_nanosleep(vm* v);
     int64_t do_openat(vm* v);
+    int64_t do_openat2(vm* v);
     int64_t do_read(vm* v);
     int64_t do_write(vm* v);
     int64_t do_lseek(vm* v);

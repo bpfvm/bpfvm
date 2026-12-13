@@ -18,6 +18,7 @@ set(_posix_sources
     signal_queue.cpp
     memory.cpp
     file_io.cpp
+    openat2.cpp
     filesystem.cpp
     fd_ops.cpp
     socket.cpp

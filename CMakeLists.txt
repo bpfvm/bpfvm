@@ -195,6 +195,7 @@ if(BUILD_TESTING)
     set(BPF_ROOT_TESTS
         test_root
         test_unix_sock
+        test_openat2
     )
 
     foreach(test_source IN LISTS TEST_SOURCES)

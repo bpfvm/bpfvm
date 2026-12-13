@@ -409,6 +409,7 @@ int64_t (PosixSyscall::syscall)(vm* v, uint32_t call) {
     case BPF_SYS_IOCTL:      return do_ioctl(v);
     // —— 文件 I/O ——
     case BPF_SYS_OPENAT:     return do_openat(v);
+    case BPF_SYS_OPENAT2:    return do_openat2(v);
     case BPF_SYS_CLOSE:      return do_close(v);
     case BPF_SYS_READ:       return do_read(v);
     case BPF_SYS_WRITE:      return do_write(v);
