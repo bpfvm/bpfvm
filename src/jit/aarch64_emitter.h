@@ -24,8 +24,11 @@
 //   X23         │ r10   │ callee-saved   │ 只读帧指针（永远不写回）
 //  ─────────────┼───────┼────────────────┼─────────────────────────
 //   X28         │ —     │ 固定           │ vm* 指针
-//   X0-X2       │ —     │ scratch        │ helper 调用参数
+//   X0-X5       │ —     │ scratch        │ helper 调用参数 / 访存与合并临时
 //   X15         │ —     │ scratch        │ TLB 索引 / helper 跳板
+//   X16-X17     │ —     │ scratch        │ 合并基址缓存 / vm_exit_fast 返回通道
+//   V0-V1       │ —     │ caller-saved   │ 标量浮点临时
+//   V16-V27     │ —     │ caller-saved   │ 私有栈槽 [r10+off] 寄存器提升
 //   SP          │ —     │ 固定           │ 硬件栈指针
 //   LR (X30)    │ —     │ 固定           │ 返回地址
 //
@@ -78,7 +81,7 @@ namespace ARM {
     constexpr uint8_t LR  = 30;   // X30 = Link Register
     constexpr uint8_t SP  = 31;   // SP or ZR depending on context
 
-    // FP/向量寄存器（V0-V31）。标量 FP 用 V0/V1 做 caller-saved scratch。
+    // FP/向量寄存器（V0-V31）。V0/V1 供标量 FP 使用；V16-V27（caller-saved）用于私有栈槽提升。
     constexpr uint8_t V0  = 0;
     constexpr uint8_t V1  = 1;
 }
@@ -101,6 +104,41 @@ constexpr uint8_t BPF_CALLER_SAVED_ARM[BPF_CALLER_SAVED_COUNT] = {
 // ---------------------------------------------------------------------------
 class AArch64Emitter : public EmitterBase {
 public:
+    void reset() {
+        EmitterBase::reset();
+        cold_mem_stubs_.clear();
+        cold_coalesce_stubs_.clear();
+        cold_guard_stubs_.clear();
+        cold_cont_stubs_.clear();
+        cold_safepoint_stubs_.clear();
+        coalesce_plan_.clear();
+        eff_in_.clear();
+        orig_in_.clear();
+        v_spills_.clear();
+        seg_caches_.clear();
+        vm_exit_fast_offset_ = 0;
+        raw_flush_and_exit_offset_ = 0;
+        frame_bytes_ = kBaseFrameBytes;
+        cur_bpf_idx_ = -1;
+        hoist_r10_ = false;
+        r10_private_spills_ = false;
+        entry_gpa_ = 0;
+        hoist_r10_min_off_ = 0;
+        hoist_r10_span_ = 0;
+        hoist_r10_has_write_ = false;
+        hoist_r10_entry_gpa_ = 0;
+        reset_block_state();
+    }
+
+    void prepare_coalescing(const bpf_insn* entry_pc, uint64_t entry_gpa, int num_insns,
+                            const std::vector<bool>& reachable,
+                            const std::vector<uint32_t>& branch_in_count);
+    void emit_entry_hoists();
+    void on_bpf_insn(int idx);
+    void emit_cold_stubs(std::vector<AbortPatchInfo>& abort_patches);
+    int try_emit_peephole(const bpf_insn* entry_pc, int idx, int num_insns,
+                          std::vector<JumpPlaceholder>& placeholders);
+
     // --- High-level BPF instruction emission ---
 
     size_t emit_prologue();
@@ -152,6 +190,164 @@ public:
     void patch_branch_abort(size_t off, size_t target) { patch_branch_uncond(off, target); }
 
 private:
+    struct ColdMemStub {
+        std::vector<size_t> miss_jumps;
+        size_t resume_offset;
+        int access_size;
+        bool is_write;
+        int bpf_index;
+    };
+    struct ColdCoalesceStub {
+        std::vector<size_t> miss_jumps;
+        size_t resume_offset;
+        uint8_t base_reg;
+        uint8_t host_slot;
+        int8_t  guest_slot;
+        int8_t  seg_cache_idx;
+        int8_t  restore_x17_slot;
+        int32_t min_off;
+        int32_t span;
+        bool has_write;
+        bool is_entry_r10_hoist;
+        uint64_t first_gpa;
+    };
+    struct VSpillSlot {
+        int16_t off;
+        uint8_t vreg;
+        bool is_dw;
+        bool has_write;
+    };
+    struct SegCacheInfo {
+        uint8_t base_reg;
+        int32_t min_off;
+        int32_t span;
+        bool has_write;
+        bool prefetch_at_entry;
+    };
+    struct ColdGuardStub {
+        size_t fail_jump;
+        uint64_t insn_gpa;
+    };
+    struct ColdContStub {
+        size_t mismatch_jump;
+        size_t flags_jump;
+    };
+    struct CoalescePlanEntry {
+        uint8_t mode = 0;      // 0 = none, 1 = first (check & cache), 2 = cached hit, 3 = guarded hit
+        uint8_t base_reg = 0;
+        uint8_t host_slot = 0; // 0 = r10, 1..6 = value-id slots
+        int8_t  guest_slot = -1; // 7..12 when guard needed, else -1
+        int8_t  seg_cache_idx = -1; // 0..5 for call-free loop segment cache, else -1
+        bool has_write = false;
+        int32_t min_off = 0;
+        int32_t span = 0;
+        uint64_t insn_gpa = 0;
+    };
+    struct ColdSafepointStub {
+        size_t flags_jump;
+        size_t resume_offset;
+        uint64_t insn_gpa;
+    };
+
+    std::vector<ColdMemStub> cold_mem_stubs_;
+    std::vector<ColdCoalesceStub> cold_coalesce_stubs_;
+    std::vector<ColdGuardStub> cold_guard_stubs_;
+    std::vector<ColdContStub> cold_cont_stubs_;
+    std::vector<ColdSafepointStub> cold_safepoint_stubs_;
+    std::vector<CoalescePlanEntry> coalesce_plan_;
+    std::vector<uint32_t> eff_in_;
+    std::vector<uint32_t> orig_in_;
+    std::vector<VSpillSlot> v_spills_; // private [r10+off] slots promoted to V16..V27
+    std::vector<SegCacheInfo> seg_caches_;
+    size_t vm_exit_fast_offset_ = 0;
+    size_t raw_flush_and_exit_offset_ = 0;
+    static constexpr int kFastEntryFlagOff = 104;
+    static constexpr int kSegCacheBaseOff  = 112;
+    static constexpr int kBaseFrameBytes   = 112; // 16-byte aligned (slots 0..12 + fast-entry flag)
+    static constexpr int kMaxSegCaches     = 6;
+    int frame_bytes_ = kBaseFrameBytes;
+    int cur_bpf_idx_ = -1;
+
+    static int seg_gb_off(int c)    { return kSegCacheBaseOff + c * 24; }
+    static int seg_lim_off(int c)   { return kSegCacheBaseOff + c * 24 + 8; }
+    static int seg_delta_off(int c) { return kSegCacheBaseOff + c * 24 + 16; }
+
+    const VSpillSlot* find_v_spill(int16_t off) const {
+        for (const auto& s : v_spills_) {
+            if (s.off == off) return &s;
+        }
+        return nullptr;
+    }
+
+    bool hoist_r10_ = false;
+    bool r10_private_spills_ = false;
+    uint64_t entry_gpa_ = 0;
+    int32_t hoist_r10_min_off_ = 0;
+    int32_t hoist_r10_span_ = 0;
+    bool hoist_r10_has_write_ = false;
+    uint64_t hoist_r10_entry_gpa_ = 0;
+
+    // Intra-block codegen state (reset at branch targets & calls)
+    int x16_cached_slot_ = -1;
+    int x17_cached_slot_ = -1;
+    int8_t copy_of_[11] = {-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1};
+    bool cf_valid_ = false;
+    bool cf_is_sub_ = false;
+    uint8_t cf_sum_ = 0;
+    uint8_t cf_op1_ = 255;
+    uint8_t cf_op2_ = 255;
+    bool cf_is_64_ = true;
+    bool adc_cf_valid_ = false;
+    uint8_t adc_carry_reg_ = 255;
+
+    void invalidate_flags() {
+        cf_valid_ = false;
+        cf_is_sub_ = false;
+        adc_cf_valid_ = false;
+    }
+    void reset_block_state() {
+        x16_cached_slot_ = -1;
+        x17_cached_slot_ = -1;
+        for (int i = 0; i < 11; i++) copy_of_[i] = -1;
+        invalidate_flags();
+    }
+    void invalidate_reg_copy(uint8_t r) {
+        if (r < 11) copy_of_[r] = -1;
+        for (int i = 0; i < 11; i++) {
+            if (copy_of_[i] == (int8_t)r) copy_of_[i] = -1;
+        }
+    }
+    void on_reg_written(uint8_t r, bool preserves_flags = false) {
+        invalidate_reg_copy(r);
+        if (preserves_flags) {
+            if (r == cf_sum_) cf_valid_ = false;
+            if (r == cf_op1_) cf_op1_ = 255;
+            if (r == cf_op2_) cf_op2_ = 255;
+            if (r == adc_carry_reg_) adc_cf_valid_ = false;
+        } else {
+            invalidate_flags();
+        }
+    }
+
+    static bool is_inline_softfp(uint32_t imm);
+
+    void emit_flush_v_spills();
+    void emit_reload_v_spills();
+    void emit_invalidate_seg_caches();
+    void emit_entry_seg_prefetches();
+    size_t emit_r10_overlap_jb(uint8_t addr_reg, int32_t span, uint8_t tmp_a, uint8_t tmp_b);
+    std::vector<size_t> emit_stack_fast_check(int32_t min_off, int32_t span, uint8_t dst_host);
+    std::vector<size_t> emit_refresh_hoisted_r10();
+    void emit_tlb_index_x15(uint8_t addr_reg);
+    void emit_coalesce_check(const CoalescePlanEntry& entry);
+    uint8_t emit_coalesced_base(const CoalescePlanEntry& ce);
+
+    void load_slot(uint8_t dst, int slot_idx);
+    void store_slot(int slot_idx, uint8_t src);
+    void emit_ldx_at_base(uint8_t base_arm, uint8_t mode, uint8_t size_field, uint8_t dst_arm, int32_t disp);
+    void emit_st_at_base(uint8_t base_arm, uint8_t size_field, int32_t imm, int32_t disp);
+    void emit_stx_at_base(uint8_t base_arm, uint8_t size_field, uint8_t src_arm, int32_t disp);
+
     // --- Low-level instruction emission ---
     void emit_insn(uint32_t insn);
 
@@ -165,7 +361,11 @@ private:
 
     // ALU reg,reg
     void add_reg(uint8_t dst, uint8_t src1, uint8_t src2, bool is_64 = true);
+    void add_reg_lsl(uint8_t dst, uint8_t src1, uint8_t src2, uint8_t shift, bool is_64 = true);
+    void adds_reg(uint8_t dst, uint8_t src1, uint8_t src2, bool is_64 = true);
+    void adc_reg(uint8_t dst, uint8_t src1, uint8_t src2, bool is_64 = true);
     void sub_reg(uint8_t dst, uint8_t src1, uint8_t src2, bool is_64 = true);
+    void subs_reg(uint8_t dst, uint8_t src1, uint8_t src2, bool is_64 = true);
     void and_reg(uint8_t dst, uint8_t src1, uint8_t src2, bool is_64 = true);
     void orr_reg(uint8_t dst, uint8_t src1, uint8_t src2, bool is_64 = true);
     void eor_reg(uint8_t dst, uint8_t src1, uint8_t src2, bool is_64 = true);
@@ -182,6 +382,7 @@ private:
     // ALU reg,imm
     void add_imm(uint8_t dst, uint8_t src, int64_t imm, bool is_64 = true);
     void sub_imm(uint8_t dst, uint8_t src, int64_t imm, bool is_64 = true);
+    void subs_imm(uint8_t dst, uint8_t src, uint32_t imm, bool is_64 = true);
     void and_imm(uint8_t dst, uint8_t src, uint64_t imm, bool is_64 = true);
     void orr_imm(uint8_t dst, uint8_t src, uint64_t imm, bool is_64 = true);
     void eor_imm(uint8_t dst, uint8_t src, uint64_t imm, bool is_64 = true);
@@ -190,6 +391,7 @@ private:
     void lsl_imm(uint8_t dst, uint8_t src, uint8_t count, bool is_64 = true);
     void lsr_imm(uint8_t dst, uint8_t src, uint8_t count, bool is_64 = true);
     void asr_imm(uint8_t dst, uint8_t src, uint8_t count, bool is_64 = true);
+    void ubfx(uint8_t dst, uint8_t src, uint8_t lsb, uint8_t width, bool is_64 = true);
 
     // Compare / Test
     void cmp_reg(uint8_t src1, uint8_t src2, bool is_64 = true);
@@ -229,8 +431,10 @@ private:
     void cbz(uint8_t reg, bool is_64 = true);  // placeholder
     void cbnz(uint8_t reg, bool is_64 = true); // placeholder
 
-    // Memory barrier
+    // Memory barrier / SIMD stack spill
     void dmb();
+    void ldr_d_imm(uint8_t vt, uint8_t base, int32_t offset);
+    void str_d_imm(uint8_t vt, uint8_t base, int32_t offset);
 
     // --- 标量浮点原语（虚拟 FP 指令的 JIT 实现所需）---
     //   V 寄存器编码与 X 寄存器共用 0..31（取低 5 位）。
@@ -283,10 +487,12 @@ private:
     };
     // W0 = flags；返回 CBNZ 占位（非 0 走 .slow）
     size_t emit_call_flags_check();
-    // 内联 push_frame：读 cur_frame 解码 caller 总长 -> 溢出检查 -> 写 64B 新帧
-    // （frame[0] 按 src 装载），返回 B.cc .overflow 占位
-    size_t emit_push_frame_inline(const FrameSrc& src, uint64_t ret_gpa,
-                                  std::vector<AbortPatchInfo>& abort_patches, int bpf_index);
+    struct PushFrameJumps {
+        size_t slow_cs;      // stack cache miss (CoW / split / pthread / invalid r10) -> .slow
+        size_t overflow_cc;  // frame_base < STACK_BASE -> .overflow
+    };
+    // 内联 push_frame：主栈非 CoW 快路径单次校验 cur_frame + frame_base，未命中回退 caller 的 .slow
+    PushFrameJumps emit_push_frame_inline(const FrameSrc& src, uint64_t ret_gpa);
     // .overflow：原子置 VM_KILLED -> vm_exit
     void emit_call_overflow_stub(size_t overflow_b);
     // .cont：r10 reload + flags/pc 检查；cont_jmps 为跳入 .cont 的 b 占位集合
