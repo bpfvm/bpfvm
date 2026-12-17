@@ -16,7 +16,6 @@
 # （--with-openssl=root）；zlib 组件可选（缺失则 configure 不编 zlib 模块）。
 set -e
 source "$(dirname "${BASH_SOURCE[0]}")/env.sh"
-make_ld_wrapper
 require_base
 
 # _ctypes 依赖 ffi 组件(root/lib/libffi.{a,so} + pkgconfig/libffi.pc);
@@ -49,6 +48,7 @@ if [ ! -x "${HOST_INSTALL}/bin/python3.13" ]; then
     cd "${ROOT_DIR}"
 fi
 
+make_ld_wrapper
 rm -rf "${BUILD_DIR}"
 mkdir -p "${BUILD_DIR}"
 cd "${BUILD_DIR}"
@@ -74,8 +74,9 @@ fi
 # 帧上限 384KB（libmpdec transpose 的 buf1/buf2 两个 128x128 u64 缓冲即 256KB）。
 # PKG_CONFIG_LIBDIR 指向目标侧空目录：隔断宿主 .pc（否则 pkg-config 探到宿主
 # zlib -> 误开 binascii 的 USE_ZLIB_CRC32，-nostdinc 下 zlib.h 必然找不到）
+PY_SRC_REL="../../thirdparty/cpython"
 PY_CFLAGS="${PY_CFLAGS//-bpf-stack-size=16384/-bpf-stack-size=393216}"
-PY_CFLAGS="${PY_CFLAGS} -DTHREAD_STACK_SIZE=0x1000000 -Wno-error"
+PY_CFLAGS="${PY_CFLAGS} -DTHREAD_STACK_SIZE=0x1000000 -Wno-error -ffile-prefix-map=${PY_SRC_REL}=. -ffile-prefix-map=${PY_SRC}=."
 export PKG_CONFIG_LIBDIR="${PREFIX}/lib/pkgconfig"
 
 # CPPFLAGS：configure 的 $CPP 探测（platform_triplet 等）默认按 host 预处理，
@@ -100,11 +101,11 @@ LDFLAGS="${COMMON_LDFLAGS}" \
 LIBS="-L${PREFIX}/lib -l:libc.so" \
 LDSHARED="${BPFVM_LD} -shared -L${PREFIX}/lib" \
 BLDSHARED="${BPFVM_LD} -shared -L${PREFIX}/lib" \
-CC="${CLANG_WRAPPER}" \
+CC="clang" \
 CC_FOR_BUILD="gcc" \
 AR="ar" \
 RANLIB="ranlib" \
-"${PY_SRC}/configure" \
+"${PY_SRC_REL}/configure" \
     --build=x86_64-linux-gnu \
     --host=bpf-unknown-linux \
     --prefix=/ \
@@ -136,9 +137,22 @@ mkdir -p "${PREFIX}/lib/python3.13/site-packages"
 unzip -qo "${PIP_WHEEL}" -d "${PREFIX}/lib/python3.13/site-packages/"
 echo "pip: $(basename "${PIP_WHEEL}") -> site-packages/"
 
+# 清理安装产物中的宿主构建路径（在 compileall 之前执行，确保生成的 .pyc 也不含宿主路径）
+relocate_pc "${PREFIX}/lib/pkgconfig/python-3.13.pc" \
+    "${PREFIX}/lib/pkgconfig/python-3.13-embed.pc"
+sanitize_host_paths \
+    "${PREFIX}/bin/python3.13-config" \
+    "${PREFIX}/lib/python3.13/_sysconfigdata__linux_.py" \
+    "${PREFIX}/lib/python3.13/config-3.13/Makefile" \
+    "${PREFIX}/lib/python3.13/config-3.13/config.c" \
+    "${PREFIX}/lib/python3.13/config-3.13/python-config.py"
+rm -rf "${PREFIX}/lib/python3.13/config-3.13/__pycache__" \
+    "${PREFIX}/lib/python3.13/__pycache__"/_sysconfigdata__linux_*.pyc
+
 # 预编译字节码（发行版惯例）：宿主 build-python 与目标同版本，pyc 跨平台通用。
 # checked-hash 校验不依赖 mtime（同步目录时间戳漂移安全），也免去 guest 首次
 # import 现场编译+回写 pyc（实测 pip import 26.7s -> 12.2s）
-"${HOST_INSTALL}/bin/python3.13" -m compileall -q -j "$(nproc)" \
+"${HOST_INSTALL}/bin/python3.13" -m compileall -q -f -j "$(nproc)" \
+    -s "${PREFIX}" -p / \
     --invalidation-mode checked-hash "${PREFIX}/lib/python3.13"
 echo "done: root/bin/python3.13 + root/lib/python3.13/ + include/python3.13/ + libpython3.13.a"

@@ -29,17 +29,19 @@ echo "=== nghttp2: configure ==="
 #   --host：交叉模式，跳过运行型探测（BPF 二进制无法在宿主执行）。
 #   栈 64KB：nghttp2_session_recv 等状态机函数局部缓冲超默认 16KB。
 NGHTTP2_CFLAGS="${CFLAGS_NOG/${STACK_FLAG}/-mllvm -bpf-stack-size=65536}"
-CC="${CLANG_WRAPPER}" \
+CC="clang" \
 CFLAGS="${NGHTTP2_CFLAGS}" \
 LDFLAGS="${COMMON_LDFLAGS} -L${PREFIX}/lib" \
 LIBS="-l:libc.so" \
 "${NGHTTP2_DIR}/configure" --host=bpf-unknown-linux \
-    --prefix="${PREFIX}" \
+    --prefix="/" \
     --enable-lib-only --disable-shared
 
 echo "=== nghttp2: make ==="
 make -j"${JOBS}"
-make install
+make install DESTDIR="${PREFIX}"
+rm -f "${PREFIX}/lib/libnghttp2.la"
+relocate_pc "${PREFIX}/lib/pkgconfig/libnghttp2.pc"
 
 echo "=== nghttp2: 合成 libnghttp2.so ==="
 synth_so libnghttp2

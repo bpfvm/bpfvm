@@ -53,12 +53,12 @@ OPENSSL_CFLAGS="${OPENSSL_CFLAGS} -UOPENSSL_NO_ASM -D__SIZEOF_INT128__=16"
 CFLAGS="${OPENSSL_CFLAGS}" \
 LDFLAGS="${COMMON_LDFLAGS}" \
 LDLIBS="-L${PREFIX}/lib -l:libc.so" \
-CC="${CLANG_WRAPPER}" \
+CC="clang" \
 AR="ar" \
 RANLIB="ranlib" \
 perl "${OPENSSL_DIR}/Configure" \
     --config="${BPF_CONF}" \
-    --prefix="${PREFIX}" \
+    --prefix="/" \
     --openssldir="/etc/ssl" \
     threads \
     no-tests no-rdrand no-egd no-ktls no-weak-ssl-ciphers no-cmp \
@@ -66,7 +66,10 @@ perl "${OPENSSL_DIR}/Configure" \
     bpf-unknown-none
 
 echo "=== openssl: make libcrypto.a / libssl.a ==="
-make -j"${JOBS}" build_generated build_libs
+make -j"${JOBS}" build_generated
+# 重写 crypto/buildinf.h，去掉 compiler_flags 中的宿主编译路径
+perl "${OPENSSL_DIR}/util/mkbuildinf.pl" "clang" "bpf-unknown-none" > crypto/buildinf.h
+make -j"${JOBS}" build_libs
 
 echo "=== openssl: 收集库产物 ==="
 LIBCRYPTO=$(find "${BUILD_DIR}" -name libcrypto.a -not -path '*/test/*' 2>/dev/null | head -1)
@@ -91,16 +94,20 @@ if ! make install_sw DESTDIR="${BUILD_DIR}/install_root" >/dev/null 2>&1; then
     cp -f "${BUILD_DIR}"/include/openssl/*.h "${PREFIX}/include/openssl/"
 else
     rm -rf "${PREFIX}/include/openssl"
-    if [ -d "${BUILD_DIR}/install_root${PREFIX}/include/openssl" ]; then
-        cp -r "${BUILD_DIR}/install_root${PREFIX}/include/openssl" "${PREFIX}/include/openssl"
+    if [ -d "${BUILD_DIR}/install_root/include/openssl" ]; then
+        cp -r "${BUILD_DIR}/install_root/include/openssl" "${PREFIX}/include/openssl"
     fi
 fi
 echo "libcrypto.a / libssl.a / 头文件安装完成"
 
 # pkgconfig/*.pc 同样只落在 DESTDIR 下（curl/ngtcp2 的 configure 经 pkg-config
 # 探测 libssl/libcrypto，依赖这些 .pc）。
-if [ -d "${BUILD_DIR}/install_root${PREFIX}/lib/pkgconfig" ]; then
-    cp -f "${BUILD_DIR}/install_root${PREFIX}/lib/pkgconfig/"*.pc "${PREFIX}/lib/pkgconfig/"
+mkdir -p "${PREFIX}/lib/pkgconfig"
+if [ -d "${BUILD_DIR}/install_root/lib/pkgconfig" ]; then
+    cp -f "${BUILD_DIR}/install_root/lib/pkgconfig/"*.pc "${PREFIX}/lib/pkgconfig/"
+    relocate_pc "${PREFIX}/lib/pkgconfig/openssl.pc" \
+        "${PREFIX}/lib/pkgconfig/libcrypto.pc" \
+        "${PREFIX}/lib/pkgconfig/libssl.pc"
 fi
 
 # 合成 .so（依赖链 libssl.so -> libcrypto.so -> libc.so）。

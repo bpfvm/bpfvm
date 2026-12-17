@@ -35,19 +35,22 @@ echo "=== ngtcp2: configure ==="
 #   编译探测确认 QUIC 接口存在）。
 #   栈 64KB：crypto/conn 状态机函数局部缓冲超默认 16KB（与 nghttp2 同因）。
 NGTCP2_CFLAGS="${CFLAGS_NOG/${STACK_FLAG}/-mllvm -bpf-stack-size=65536}"
-CC="${CLANG_WRAPPER}" \
+CC="clang" \
 CFLAGS="${NGTCP2_CFLAGS}" \
 LDFLAGS="${COMMON_LDFLAGS} -L${PREFIX}/lib" \
 LIBS="-l:libc.so" \
 PKG_CONFIG_LIBDIR="${PREFIX}/lib/pkgconfig" \
 "${NGTCP2_DIR}/configure" --host=bpf-unknown-linux \
-    --prefix="${PREFIX}" \
+    --prefix="/" \
     --enable-lib-only --disable-shared --disable-cryptotest \
     --with-openssl
 
 echo "=== ngtcp2: make ==="
 make -j"${JOBS}"
-make install
+make install DESTDIR="${PREFIX}"
+rm -f "${PREFIX}/lib/libngtcp2.la" "${PREFIX}/lib/libngtcp2_crypto_ossl.la"
+relocate_pc "${PREFIX}/lib/pkgconfig/libngtcp2.pc" \
+    "${PREFIX}/lib/pkgconfig/libngtcp2_crypto_ossl.pc"
 
 echo "=== ngtcp2: 合成 .so ==="
 # shared.c（crypto 公共层）自 v1.x 起直接编入各后端库，无独立 libngtcp2_crypto

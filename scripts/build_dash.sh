@@ -16,14 +16,13 @@ cd "${DASH_DIR}"
 ./autogen.sh
 
 echo "=== dash: configure (bpf-unknown-none) ==="
-# out-of-tree 构建，源码树保持干净
+# out-of-tree 构建，源码树保持干净（清空旧构建目录避免复用陈旧 .o）
+rm -rf "${BUILD_DIR}"
 mkdir -p "${BUILD_DIR}"
 cd "${BUILD_DIR}"
-# 上次构建残留的 builtins 生成物会让 make 误判已生成，清掉
-rm -f src/builtins.def src/builtins.c src/builtins.h
 "${DASH_DIR}/configure" \
     --host=bpf-unknown-none \
-    CC="${CLANG_WRAPPER}" \
+    CC="clang" \
     CC_FOR_BUILD="gcc" \
     CFLAGS="-std=gnu11 ${COMMON_CFLAGS} -DJOBS=1" \
     LDFLAGS="${COMMON_LDFLAGS}" \

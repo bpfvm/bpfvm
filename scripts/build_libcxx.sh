@@ -37,6 +37,7 @@ BUILD_DIR="${ROOT_DIR}/build/libcxx"
 # 永远串不上（::int32_t 未定义）。目标 -I 在前、下面的 musl -isystem 在后，顺序天然正确。
 BASE_FLAGS="-target bpf -mcpu=v4 -O1 -fno-builtin -fno-math-errno \
     -mllvm -bpf-stack-size=16384 -nostdinc -D_GNU_SOURCE \
+    -ffile-prefix-map=${ROOT_DIR}=. -ffile-prefix-map=${LLVM_TREE}=. \
     -isystem ${ROOT_DIR}/root/include -isystem ${ROOT_DIR}/include -isystem ${CLANG_RES} \
     -fpass-plugin=${PASS_WIDEARGS} \
     -fpass-plugin=${PASS_SOFTFP} \

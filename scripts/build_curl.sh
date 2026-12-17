@@ -45,13 +45,13 @@ echo "=== curl: configure ==="
 #   零 CA 文件依赖；configure 的宏对缺文件只静默跳过，故上方先显式预检）。
 #   栈 64KB：连接状态机等函数局部缓冲超默认 16KB（与 nghttp2 同因）。
 CURL_CFLAGS="${CFLAGS_NOG/${STACK_FLAG}/-mllvm -bpf-stack-size=65536}"
-CC="${CLANG_WRAPPER}" \
+CC="clang" \
 CFLAGS="${CURL_CFLAGS}" \
 LDFLAGS="${COMMON_LDFLAGS} -L${PREFIX}/lib" \
 LIBS="-l:libc.so" \
 PKG_CONFIG_LIBDIR="${PREFIX}/lib/pkgconfig" \
 "${CURL_DIR}/configure" --host=bpf-unknown-linux \
-    --prefix="${PREFIX}" \
+    --prefix="/" \
     --with-openssl="${PREFIX}" \
     --with-nghttp2="${PREFIX}" \
     --with-nghttp3="${PREFIX}" \
@@ -76,6 +76,9 @@ make -j"${JOBS}"
     echo "错误: make 未产出 src/curl" >&2
     exit 1
 }
-make install
+make install DESTDIR="${PREFIX}"
+rm -f "${PREFIX}/lib/libcurl.la"
+relocate_pc "${PREFIX}/lib/pkgconfig/libcurl.pc"
+sanitize_host_paths "${PREFIX}/bin/curl-config"
 
 echo "done: root/bin/curl (git $(git -C "${CURL_DIR}" log -1 --format=%h))"

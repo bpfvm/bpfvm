@@ -39,7 +39,7 @@ bash_cv_termcap_lib=libc \
 CFLAGS="${CFLAGS_NOG}" \
 CPPFLAGS="-target bpf -mcpu=v4 -nostdinc -isystem ${PREFIX}/include" \
 LDFLAGS="${COMMON_LDFLAGS} ${PREFIX}/lib/libc.a" \
-CC="${CLANG_WRAPPER}" \
+CC="clang" \
 AR="ar" RANLIB="ranlib" \
 "${RL_DIR}/configure" \
     --build=x86_64-linux-gnu \
@@ -50,7 +50,7 @@ AR="ar" RANLIB="ranlib" \
 echo "=== readline: make ==="
 make -j"${JOBS}"
 
-"${CLANG_WRAPPER}" ${CFLAGS_NOG} -c "${ROOT_DIR}/scripts/termcap_shim.c" \
+clang ${CFLAGS_NOG} -c "${ROOT_DIR}/scripts/termcap_shim.c" \
     -o "${BUILD_DIR}/termcap_shim.o"
 cp -f libreadline.a libreadline-merge.a
 ar r libreadline-merge.a termcap_shim.o $(ar t libhistory.a)

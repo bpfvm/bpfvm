@@ -31,17 +31,19 @@ cd "${BUILD_DIR}"
 echo "=== nghttp3: configure ==="
 #   栈 64KB：qpack/帧解析函数局部缓冲超默认 16KB（与 nghttp2 同因）。
 NGHTTP3_CFLAGS="${CFLAGS_NOG/${STACK_FLAG}/-mllvm -bpf-stack-size=65536}"
-CC="${CLANG_WRAPPER}" \
+CC="clang" \
 CFLAGS="${NGHTTP3_CFLAGS}" \
 LDFLAGS="${COMMON_LDFLAGS} -L${PREFIX}/lib" \
 LIBS="-l:libc.so" \
 "${NGHTTP3_DIR}/configure" --host=bpf-unknown-linux \
-    --prefix="${PREFIX}" \
+    --prefix="/" \
     --enable-lib-only --disable-shared
 
 echo "=== nghttp3: make ==="
 make -j"${JOBS}"
-make install
+make install DESTDIR="${PREFIX}"
+rm -f "${PREFIX}/lib/libnghttp3.la"
+relocate_pc "${PREFIX}/lib/pkgconfig/libnghttp3.pc"
 
 echo "=== nghttp3: 合成 libnghttp3.so ==="
 synth_so libnghttp3

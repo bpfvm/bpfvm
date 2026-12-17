@@ -28,6 +28,7 @@ CFLAGS="-target bpf -mcpu=v4 -O1 -fno-builtin -Werror=macro-redefined \
   -fpass-plugin=$WIDEARGS \
   -fpass-plugin=$SOFTFP \
   -fstack-size-section \
+  -ffile-prefix-map=${ROOT_DIR}=. \
   -I$ROOT_DIR/root/include"
 
 echo "=== musl: configure (ARCH=bpf) in $BUILD ==="

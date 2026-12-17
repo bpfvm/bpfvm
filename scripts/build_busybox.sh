@@ -33,14 +33,13 @@ patch -d "${BB_DIR}" -p1 --silent \
 # bpf-gcc 时优先命中它（host gcc 正确透传 -static）。系统 bpf-gcc 不动，仅影响本构建。
 if [ -n "${LD_WRAPPER_DIR}" ] && [ -x /usr/bin/gcc ]; then
     ln -sf /usr/bin/gcc "${LD_WRAPPER_DIR}/bpf-gcc"
-    cat > "${LD_WRAPPER_DIR}/clang" <<EOF
+    cat > "${LD_WRAPPER_DIR}/bin/clang" <<EOF
 #!/bin/bash
 export COMPILER_PATH="${LD_WRAPPER_DIR}"
 export PATH="${LD_WRAPPER_DIR}:\${PATH}"
-exec "$(command -v clang)" "\$@"
+exec "${REAL_CLANG}" "\$@"
 EOF
-    chmod +x "${LD_WRAPPER_DIR}/clang"
-    CLANG_WRAPPER="${LD_WRAPPER_DIR}/clang"
+    chmod +x "${LD_WRAPPER_DIR}/bin/clang"
 fi
 
 do_configure() {
@@ -103,7 +102,7 @@ do_configure() {
     [ "${LINK_MODE}" != "static" ] && sed -i "s|^CONFIG_STATIC=y|# CONFIG_STATIC is not set|" .config
 
     # olddefconfig 同步依赖关系
-    make HOSTCC=gcc CC="${CLANG_WRAPPER}" olddefconfig >/dev/null 2>&1 || true
+    make HOSTCC=gcc CC="clang" olddefconfig >/dev/null 2>&1 || true
     # 清理上次构建的陈旧 .o（config 改变后，被禁 applet 的 .o 仍会残留并参与链接）
     make clean >/dev/null 2>&1 || true
     echo "=== busybox: config 关键项检查 ==="
@@ -117,7 +116,7 @@ do_build() {
     [ "${LINK_MODE}" = "static" ] && ldflags="${ldflags} -static"
     make -j"${JOBS}" \
          HOSTCC=gcc \
-         CC="${CLANG_WRAPPER}" \
+         CC="clang" \
          ARCH=bpf \
          CROSS_COMPILE= \
          KBUILD_VERBOSE=0 \

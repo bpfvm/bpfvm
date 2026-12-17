@@ -26,7 +26,7 @@ cd "${BUILD_DIR}"
 #   LDFLAGS 挂 libc.a：strerror/vsnprintf 等探测是链接型（无 -c），裸链没有
 #   libc 必挂，会误判 No 并要求 --insecure。
 echo "=== zlib: configure ==="
-CHOST=bpf-unknown-linux CC="${CLANG_WRAPPER}" AR="ar" RANLIB="ranlib" \
+CHOST=bpf-unknown-linux CC="clang" AR="ar" RANLIB="ranlib" \
     CFLAGS="${CFLAGS_NOG}" \
     LDFLAGS="${COMMON_LDFLAGS} ${PREFIX}/lib/libc.a" \
     "${ZLIB_DIR}/configure" --static --prefix="${PREFIX}"

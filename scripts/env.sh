@@ -4,6 +4,9 @@
 # 被 source 时 BASH_SOURCE[0] 指向本文件，其目录的上一级即项目根。
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+# 避免宿主 PKG_CONFIG_PATH / LD_LIBRARY_PATH / LIBRARY_PATH 干扰交叉探测、
+# 让 libtool 在删除 .la 后误拾取宿主库或泄露宿主路径
+unset PKG_CONFIG_PATH LD_LIBRARY_PATH LIBRARY_PATH
 CLANG_RES="$(clang -print-resource-dir)/include"
 BPFVM_LD="${ROOT_DIR}/build/bpfvm-ld"
 
@@ -29,7 +32,7 @@ PASS_LIBCALLLOWER="${ROOT_DIR}/build/libBpfLibcallLower.so"
 # （frame_slot.h，值来自 .stack_sizes）；多函数共段时仅首函数有精确槽、
 # 其余运行期回退 -S，故全链路保持此 flag。
 STACK_FLAG="-mllvm -bpf-stack-size=16384"
-COMMON_CFLAGS="-target bpf -mcpu=v4 -O1 ${STACK_FLAG} -ffunction-sections -nostdinc -fno-builtin -D_GNU_SOURCE"
+COMMON_CFLAGS="-target bpf -mcpu=v4 -O1 ${STACK_FLAG} -ffunction-sections -nostdinc -fno-builtin -D_GNU_SOURCE -ffile-prefix-map=${ROOT_DIR}=."
 [ -f "$PASS_WIDEARGS" ] && COMMON_CFLAGS="$COMMON_CFLAGS -fpass-plugin=$PASS_WIDEARGS"
 [ -f "$PASS_SOFTFP" ] && COMMON_CFLAGS="$COMMON_CFLAGS -fpass-plugin=$PASS_SOFTFP"
 # BpfLibcallLower：intrinsic -> musl libcall（memcpy/memmove/memset/trap/floor/ceil/trunc/round）。
@@ -44,7 +47,7 @@ COMMON_LDFLAGS="-target bpf -nostdlib"
 # COMMON_CFLAGS 去 -g 版：第三方 C 库/程序（openssl/zlib/readline/cpython）一律用它
 # —— clang -target bpf -g 对部分函数声明 ICE（LLVM #213714，详见 AGENTS.md），
 # 损失的 DWARF 可接受（不调这些库的内部）。
-CFLAGS_NOG="${COMMON_CFLAGS//-g/}"
+CFLAGS_NOG="${COMMON_CFLAGS// -g / }"
 
 # 组件脚本（build_<comp>.sh）开工前检查基础产物：musl 头 + libc.a/libc.so
 # （均由 scripts/build_musl.sh 产出；基础构建 = ./scripts/build_root.sh 无参数）。
@@ -53,6 +56,45 @@ require_base() {
         echo "错误: 缺少基础产物 root/lib/libc.{a,so}，先运行一次 ./scripts/build_root.sh（无参数）" >&2
         exit 1
     }
+}
+
+# 将 .pc 文件中的宿主绝对路径改为相对 pcfiledir 的可重定位路径，避免泄露宿主目录
+relocate_pc() {
+    local f
+    local -a files=()
+    for f in "$@"; do
+        [ -f "${f}" ] && [ ! -L "${f}" ] && files+=("${f}")
+    done
+    [ ${#files[@]} -gt 0 ] || return 0
+    ROOT_DIR="${ROOT_DIR}" perl -pi -e '
+        BEGIN { $root = $ENV{ROOT_DIR}; $sys = "$root/root"; }
+        s{^prefix=(?:/|\Q$sys\E)[ \t]*$}{prefix=\${pcfiledir}/../..};
+        s{-L[^\x27"\s]*\Q$root\E[^\x27"\s]*}{}g;
+        s{\Q$sys\E}{\${pcfiledir}/../..}g;
+        s{\Q$root\E}{.}g;
+    ' -- "${files[@]}"
+}
+
+# 将脚本/配置文本中的宿主构建路径（ROOT_DIR、HOME）替换为通用占位
+sanitize_host_paths() {
+    local f
+    local -a files=()
+    for f in "$@"; do
+        [ -f "${f}" ] && [ ! -L "${f}" ] && files+=("${f}")
+    done
+    [ ${#files[@]} -gt 0 ] || return 0
+    ROOT_DIR="${ROOT_DIR}" HOME="${HOME:-}" perl -pi -e '
+        BEGIN {
+            $root = $ENV{ROOT_DIR};
+            $sys  = "$root/root";
+            $home = $ENV{HOME};
+            $home =~ s{/+$}{};
+        }
+        s{\Q$sys\E/}{/}g;
+        s{\Q$sys\E(?=["\x27\s,:;)\]\}=\\]|$)}{/}g;
+        s{\Q$root\E(?=/|["\x27\s,:;)\]\}=\\]|$)}{.}g;
+        s{\Q$home\E(?=/|["\x27\s,:;)\]\}=\\]|$)}{/root}g if $home ne "" && $home ne "/root";
+    ' -- "${files[@]}"
 }
 
 # 从 root/lib/<name>.a 合成 root/lib/<name>.so。上游自带的共享库构建假定 gnu ld
@@ -93,17 +135,22 @@ clone_if_missing() {
 #     host gcc 的链接）。所以只 wrap clang：wrapper 内部 export COMPILER_PATH，bpf-gcc（clang
 #     的子进程）继承得到，host gcc（make 直接调）沾不到。
 # 共用一个 ld->bpfvm-ld 目录（COMPILER_PATH 指向它）；失败会直接报错，不再被 bpf-ld 静默替掉。
-# 调用：make_ld_wrapper -> 设 LD_WRAPPER_DIR / CLANG_WRAPPER，并在 EXIT 时清理。
+# 调用：make_ld_wrapper -> 设 LD_WRAPPER_DIR / REAL_CLANG，并将仅含 clang wrapper 的
+# bin 子目录前置到 PATH（EXIT 时清理）。ld 留在 LD_WRAPPER_DIR 中、仅经 wrapper 内的
+# COMPILER_PATH 暴露给 clang 子进程，避免宿主 gcc 的 collect2 从 PATH 拾取 bpfvm-ld。
+# 通过 PATH 覆盖而非把 wrapper 绝对路径传给 CC，避免随机临时目录写入 *-config / _sysconfigdata。
 make_ld_wrapper() {
+    [ -n "${LD_WRAPPER_DIR:-}" ] && [ -x "${LD_WRAPPER_DIR}/bin/clang" ] && return 0
     LD_WRAPPER_DIR=$(mktemp -d -p "${ROOT_DIR}" bpfvm-ldpath.XXXXXX)
+    mkdir -p "${LD_WRAPPER_DIR}/bin"
     ln -sf "${BPFVM_LD}" "${LD_WRAPPER_DIR}/ld"
     REAL_CLANG="$(command -v clang)"
-    cat > "${LD_WRAPPER_DIR}/clang" <<EOF
+    cat > "${LD_WRAPPER_DIR}/bin/clang" <<EOF
 #!/bin/bash
 export COMPILER_PATH="${LD_WRAPPER_DIR}"
 exec "${REAL_CLANG}" "\$@"
 EOF
-    chmod +x "${LD_WRAPPER_DIR}/clang"
-    CLANG_WRAPPER="${LD_WRAPPER_DIR}/clang"
+    chmod +x "${LD_WRAPPER_DIR}/bin/clang"
+    export PATH="${LD_WRAPPER_DIR}/bin:${PATH}"
     trap 'rm -rf "${LD_WRAPPER_DIR}"' EXIT
 }
