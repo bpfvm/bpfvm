@@ -505,6 +505,7 @@ public:
     bool unmap(uint64_t addr);
     void flush_tlb();
     void clear_jit_cache();
+    bool is_jit_compiled(uint64_t gpa);
     uint64_t& r(int n) {
         return reg[n];
     }

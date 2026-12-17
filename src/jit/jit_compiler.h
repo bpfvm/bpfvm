@@ -182,6 +182,7 @@ private:
     // Pre-scan: discover all reachable BPF instructions via BFS（结果写入复用向量）。
     void discover_reachable(const bpf_insn* start, int seg_limit,
                             std::vector<bool>& reachable,
+                            std::vector<bool>& deopt_insns,
                             std::vector<bool>& back_edge_targets,
                             std::vector<uint32_t>& loop_body_sizes,
                             int& func_size);

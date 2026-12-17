@@ -2340,6 +2340,91 @@ void test_jit_review_regressions() {
     assert(success);
 }
 
+// 函数末尾 noreturn CALL fallthrough 踩到相邻函数头部的 8 字节 frame_slot 或非法槽位时，
+// BFS 停在边界、emit 发射 deopt stub，不能整函数编译失败回退解释器；运行时若实际跳到非法
+// 槽位则安全 deopt 交回解释器；peephole 不得跨边界吞入非法指令槽。
+void test_jit_trailing_frame_slot_deopt() {
+    std::cout << "--- Running Test: test_jit_trailing_frame_slot_deopt ---" << std::endl;
+    bool success = true;
+
+    const char* jit_env = getenv("JIT_ENABLE");
+    bool jit_on = !jit_env || strcmp(jit_env, "0") != 0;
+    const char* old_thresh = getenv("JIT_THRESHOLD");
+    std::string saved_thresh = old_thresh ? old_thresh : "";
+    setenv("JIT_THRESHOLD", "0", 1);
+
+    // frame_slot 编解码边界：向上 16B 对齐（24 -> 32，低 4 位恒为 0）、超上限与 FALLBACK 均拒
+    uint64_t slot24 = make_frame_slot(24);
+    uint64_t decoded = 0;
+    success &= ((slot24 & 0xFULL) == 0);
+    success &= (decode_frame_slot(slot24, decoded) && decoded == 32);
+    uint64_t slot_over = make_frame_slot(FRAME_SLOT_MAX_SIZE + 16);
+    success &= ((slot_over & 0xFULL) == 0 && !decode_frame_slot(slot_over, decoded));
+    uint64_t slot_fb = make_frame_slot(FRAME_SLOT_FALLBACK);
+    success &= ((slot_fb & 0xFULL) == 0 && !decode_frame_slot(slot_fb, decoded));
+
+    // noreturn CALL fallthrough 到不同类型的坏槽位（size=0、make_frame_slot(24)、非法 reg=15）
+    auto check_trailing_slot = [&](bpf_insn bad_slot, uint64_t expected) {
+        auto ebpf_vm = vm::create();
+        bpf_insn prog[] = {
+            {BPF_ALU64 | BPF_MOV | BPF_K, 0, 0, 0, (int32_t)expected},
+            {BPF_JMP | BPF_JNE | BPF_K, 0, 0, 2, 0},
+            {BPF_JMP | BPF_CALL, 0, 1, 0, 1},
+            bad_slot,
+            {BPF_JMP | BPF_EXIT, 0, 0, 0, 0},
+        };
+        { [[maybe_unused]] bool ok = load_program_to_vm(ebpf_vm, prog, sizeof(prog) / sizeof(prog[0])); assert(ok); }
+        uint64_t res = ebpf_vm->run(&option);
+        success &= (res == expected);
+        success &= (!jit_on || ebpf_vm->is_jit_compiled(0x1000));
+    };
+
+    bpf_insn slot24_insn{};
+    memcpy(&slot24_insn, &slot24, sizeof(slot24_insn));
+    check_trailing_slot({0x00, 0, 0, 0, (int32_t)FRAME_SLOT_MAGIC}, 5050);
+    check_trailing_slot(slot24_insn, 42);
+    check_trailing_slot({0xff, 15, 15, -1, (int32_t)FRAME_SLOT_MAGIC}, 77);
+
+    // 3 指令 peephole 邻接 deopt_insns[i + 2]（src_reg=15 越界）：不得融合或越界访问 BPF_REG_MAP
+    {
+        auto ebpf_vm = vm::create();
+        bpf_insn prog[] = {
+            {BPF_ALU64 | BPF_MOV | BPF_K, 1, 0, 0, 1},
+            {BPF_ALU64 | BPF_MOV | BPF_K, 0, 0, 0, 99},
+            {BPF_JMP | BPF_JEQ | BPF_K, 1, 0, 1, 1},
+            {BPF_ALU64 | BPF_MOV | BPF_X, 0, 15, 0, 0},
+            {BPF_JMP | BPF_EXIT, 0, 0, 0, 0},
+        };
+        { [[maybe_unused]] bool ok = load_program_to_vm(ebpf_vm, prog, sizeof(prog) / sizeof(prog[0])); assert(ok); }
+        uint64_t res = ebpf_vm->run(&option);
+        success &= (res == 99ULL);
+        success &= (!jit_on || ebpf_vm->is_jit_compiled(0x1000));
+    }
+
+    // 运行时真正执行到 deopt_insns[i]：安全回退解释器并在非法槽位处报错退出
+    {
+        auto ebpf_vm = vm::create();
+        bpf_insn prog[] = {
+            {BPF_ALU64 | BPF_MOV | BPF_K, 1, 0, 0, 0},
+            {BPF_JMP | BPF_JNE | BPF_K, 1, 0, 1, 0},
+            {0xff, 15, 15, -1, (int32_t)FRAME_SLOT_MAGIC},
+            {BPF_ALU64 | BPF_MOV | BPF_K, 0, 0, 0, 123},
+            {BPF_JMP | BPF_EXIT, 0, 0, 0, 0},
+        };
+        { [[maybe_unused]] bool ok = load_program_to_vm(ebpf_vm, prog, sizeof(prog) / sizeof(prog[0])); assert(ok); }
+        uint64_t res = ebpf_vm->run(&option);
+        success &= (!jit_on || ebpf_vm->is_jit_compiled(0x1000));
+        success &= (res != 123ULL);
+        success &= (ebpf_vm->pc() == 0x1010);
+    }
+
+    if (old_thresh) setenv("JIT_THRESHOLD", saved_thresh.c_str(), 1);
+    else unsetenv("JIT_THRESHOLD");
+
+    print_test_result("test_jit_trailing_frame_slot_deopt", success);
+    assert(success);
+}
+
 int main() {
     std::cout << "Starting eBPF VM Tests..." << std::endl;
     setenv("BPF_TEST_NO_CLEAN_MMAP", "1", 1);
@@ -2459,6 +2544,7 @@ int main() {
     test_jit_coalesce_cow_safety();
     test_jit_xmm_spill_deopt_preserves_stack();
     test_jit_review_regressions();
+    test_jit_trailing_frame_slot_deopt();
 
     std::cout << "All eBPF VM Tests completed." << std::endl;
     return 0;

@@ -258,10 +258,12 @@ uint64_t vm::frame_size_of(uint64_t callee_entry) {
         }
         memcpy(&v, it->data.get() + (slot_addr - it->paddr), sizeof(v));
     }
-    if((v >> 32) != FRAME_SLOT_MAGIC || (v & FRAME_SLOT_SIZE_MASK) == FRAME_SLOT_FALLBACK) {
+    static_assert(FRAME_SLOT_MAX_SIZE <= FRAME_SIZE_MASK, "frame_slot max size exceeds frame_base[0] width");
+    uint64_t sz = 0;
+    if(!decode_frame_slot(v, sz)) {
         return options.stack_limit;
     }
-    return v & FRAME_SLOT_SIZE_MASK;
+    return sz;
 }
 
 bool vm::push_frame(uint64_t return_addr, uint64_t callee_entry, bool is_signal, bool sa_siginfo) {
@@ -1371,6 +1373,10 @@ void vm::flush_tlb() {
 
 void vm::clear_jit_cache() {
     if(jit) jit->clear();
+}
+
+bool vm::is_jit_compiled(uint64_t gpa) {
+    return jit && jit->resolve_call(this, gpa) != nullptr;
 }
 
 void vm::fill_tlb_entry(TlbEntry& dst, const memmap& m) {

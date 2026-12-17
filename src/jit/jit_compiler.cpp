@@ -233,6 +233,45 @@ void* JitCompiler<EmitterT>::resolve_call(vm* /*v*/, uint64_t callee_gpa) {
 }
 
 // ---------------------------------------------------------------------------
+// is_valid_jit_insn: static syntax check for JIT-compilable BPF instructions
+// ---------------------------------------------------------------------------
+// 识别静态不可编译的指令槽（典型场景：noreturn CALL fallthrough 踩到下一个函数
+// 头部的 8 字节 frame_slot 元数据）。在 BFS 阶段即停止穿透，并在 emit 阶段为
+// i > 0 的此类位置发射 deopt stub（运行时若真正到达则交回解释器），避免整函数
+// 编译失败回退解释器。
+static bool is_valid_jit_insn(const bpf_insn* insn) {
+    if (insn->dst_reg > 10 || insn->src_reg > 10) return false;
+    uint8_t cls  = insn->code & 0x07;
+    uint8_t op   = insn->code & 0xf0;
+    uint8_t mode = insn->code & 0xe0;
+
+    switch (cls) {
+    case BPF_LD:
+        return mode == BPF_IMM && (insn->code & 0x18) == BPF_DW && insn->dst_reg < 10;
+    case BPF_LDX:
+        if (insn->dst_reg >= 10) return false;
+        if (mode == BPF_MEM) return true;
+        return mode == BPF_MEMSX && (insn->code & 0x18) != BPF_DW;
+    case BPF_ST:
+        return mode == BPF_MEM;
+    case BPF_STX:
+        return mode == BPF_MEM || mode == BPF_ATOMIC;
+    case BPF_ALU:
+    case BPF_ALU64:
+        return insn->dst_reg < 10 && op != 0xe0 && op != 0xf0;
+    case BPF_JMP:
+        if (op == BPF_CALL) {
+            return (insn->code & 0x08) == BPF_X || insn->src_reg <= 2;
+        }
+        return op != 0xe0 && op != 0xf0;
+    case BPF_JMP32:
+        return op != BPF_CALL && op != BPF_EXIT && op != 0xe0 && op != 0xf0;
+    default:
+        return false;
+    }
+}
+
+// ---------------------------------------------------------------------------
 // discover_reachable: BFS to find all reachable BPF instructions
 // ---------------------------------------------------------------------------
 
@@ -240,6 +279,7 @@ template<typename EmitterT>
 void JitCompiler<EmitterT>::discover_reachable(
     const bpf_insn* start, int seg_limit,
     std::vector<bool>& reachable,
+    std::vector<bool>& deopt_insns,
     std::vector<bool>& back_edge_targets,
     std::vector<uint32_t>& loop_body_sizes,
     int& func_size)
@@ -248,6 +288,7 @@ void JitCompiler<EmitterT>::discover_reachable(
     if (seg_limit <= 0) return;
 
     reachable.assign(seg_limit, false);
+    deopt_insns.assign(seg_limit, false);
     back_edge_targets.assign(seg_limit, false);
     // 回边稀疏记录：(target, src)。绝大多数 pc 不是回边 target，
     // 只在遇到回边时 push，遍历后聚合。
@@ -257,7 +298,7 @@ void JitCompiler<EmitterT>::discover_reachable(
     // 显式栈（vector）：可达集与队列遍历等价，免去 deque 的分块分配
     std::vector<int> q;
     auto enqueue = [&](int idx) {
-        if (idx >= 0 && idx < seg_limit && !reachable[idx]) {
+        if (idx >= 0 && idx < seg_limit && !reachable[idx] && !deopt_insns[idx]) {
             reachable[idx] = true;
             if (idx > max_reached) max_reached = idx;
             q.push_back(idx);
@@ -281,6 +322,13 @@ void JitCompiler<EmitterT>::discover_reachable(
         int i = q.back();
         q.pop_back();
         const bpf_insn* insn = start + i;
+        if (!is_valid_jit_insn(insn)) {
+            // 非法/非指令槽（如 noreturn CALL 后的 frame_slot）：与 reachable 互斥，
+            // 仅在 emit 阶段生成 deopt stub，不再向后穿透到后续函数。
+            reachable[i] = false;
+            deopt_insns[i] = true;
+            continue;
+        }
         uint8_t cls = insn->code & 0x07;
         uint8_t op = insn->code & 0xf0;
 
@@ -288,10 +336,12 @@ void JitCompiler<EmitterT>::discover_reachable(
 
         switch (cls) {
         case BPF_LD:
-            if ((insn->code & 0xe0) == BPF_IMM && (insn->code & 0x18) == BPF_DW) {
-                next = i + 2;
+            if (i + 1 >= seg_limit) {
+                reachable[i] = false;
+                deopt_insns[i] = true;
+                continue;
             }
-            enqueue(next);
+            enqueue(i + 2);
             break;
 
         case BPF_JMP:
@@ -335,6 +385,7 @@ void JitCompiler<EmitterT>::discover_reachable(
     func_size = max_reached + 1;
 
     reachable.resize(func_size);
+    deopt_insns.resize(func_size);
     back_edge_targets.resize(func_size);
 
     // 计算每个回边目标的循环体大小：同一 target 取最远 src（max 语义）
@@ -353,6 +404,7 @@ void JitCompiler<EmitterT>::discover_reachable(
                 (insn->code & 0xe0) == BPF_IMM &&
                 (insn->code & 0x18) == BPF_DW) {
                 reachable[i + 1] = false;
+                deopt_insns[i + 1] = false;
             }
         }
     }
@@ -665,14 +717,19 @@ JitEntry* JitCompiler<EmitterT>::compile(vm* v, uint64_t gpa) {
     auto t_bfs0 = std::chrono::high_resolution_clock::now();
     int num_insns = 0;
     std::vector<bool> reachable;
+    std::vector<bool> deopt_insns;
     std::vector<bool> back_edge_targets;
     std::vector<uint32_t> loop_body_sizes;
-    discover_reachable(entry_pc, seg_limit, reachable, back_edge_targets, loop_body_sizes, num_insns);
+    discover_reachable(entry_pc, seg_limit, reachable, deopt_insns, back_edge_targets, loop_body_sizes, num_insns);
     if (debug_enabled_) stats.bfs_ns += ns_since(t_bfs0);
     // reachable 空/num_insns<=0 <=> seg_limit<=0（gpa 距段尾不足一条指令）。
     // gpa 相对段的位置不变、段大小不变，属结构性失败——缓存失败避免每次 step 重跑 BFS。
     if (num_insns <= 0) {
         mark_failed(-1, "empty-span");
+        return nullptr;
+    }
+    if (deopt_insns[0]) {
+        mark_failed(0, (entry_pc->dst_reg > 10 || entry_pc->src_reg > 10) ? "reg-num" : "emit-insn");
         return nullptr;
     }
 
@@ -694,15 +751,17 @@ JitEntry* JitCompiler<EmitterT>::compile(vm* v, uint64_t gpa) {
     std::vector<uint32_t> pc_offsets(num_insns, UINT32_MAX);
 
     // Precompute incoming branch counts for peephole fusion and intra-block coalescing.
+    // deopt_insns 与 reachable 互斥，标记 branch_in_count[i]++ 将其视为基本块边界，
+    // 统一阻止双后端 prepare_coalescing 与 try_emit_peephole 跨界融合非法槽。
     std::vector<uint32_t> branch_in_count(num_insns, 0);
     branch_in_count[0] = 1;
     for (int i = 0; i < num_insns; i++) {
+        if (deopt_insns[i]) {
+            branch_in_count[i]++;
+            continue;
+        }
         if (!reachable[i]) continue;
         const bpf_insn* insn = entry_pc + i;
-        if (insn->dst_reg > 10 || insn->src_reg > 10) {
-            mark_failed(i, "reg-num");
-            return nullptr;
-        }
         if (back_edge_targets[i]) {
             branch_in_count[i]++;
         }
@@ -734,6 +793,17 @@ JitEntry* JitCompiler<EmitterT>::compile(vm* v, uint64_t gpa) {
 
     int compiled_count = 0;
     for (int i = 0; i < num_insns; i++) {
+        if (deopt_insns[i]) {
+            pc_offsets[i] = (uint32_t)e.size();
+            uint64_t insn_gpa = entry_gpa + (uint64_t)i * sizeof(bpf_insn);
+            e.emit_set_pc_imm(insn_gpa);
+            // target_bpf_index = -1 越界 + ph.deopt=true -> patch 到 flush_and_exit
+            bpf_insn dummy_ja{};
+            dummy_ja.off = -1;
+            e.emit_ja(&dummy_ja, -1, placeholders);
+            placeholders.back().deopt = true;
+            continue;
+        }
         if (!reachable[i]) continue;
         pc_offsets[i] = (uint32_t)e.size();
 

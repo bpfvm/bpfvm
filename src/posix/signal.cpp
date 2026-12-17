@@ -649,16 +649,15 @@ int64_t PosixSyscall::do_siglongjmp(vm* v) {
     if (!env) {
         return -EFAULT;
     }
+    uint64_t new_sp   = env[4];
+    uint64_t saved_pc = env[5];
+    uint64_t crt_r1   = env[7];
+
     v->r(6) = env[0];
     v->r(7) = env[1];
     v->r(8) = env[2];
     v->r(9) = env[3];
-    v->r(10) = env[4];
-    // CRTJMP（ldso 移交控制权到主程序入口）把 argc 地址（argv-1）放进 env[7]，让主程序
-    // _start(long *p) 的 p=r1 指向 argc。普通 sigsetjmp 把 env[7] 置 0，此处不改 r1——
-    // r1 是 caller-saved，标准 longjmp 不恢复它。仅 CRTJMP 路径 env[7]!=0 才设。
-    if (env[7]) v->r(1) = env[7];
-    uint64_t saved_pc = env[5];
+    v->r(10) = new_sp;
     signal_depth(v) = static_cast<size_t>(env[6]);
     v->pc() = saved_pc;
     // pc points to syscall instruction.
@@ -673,6 +672,18 @@ int64_t PosixSyscall::do_siglongjmp(vm* v) {
         if (!pending_signals.empty()) {
             v->set_flags(vm::VM_SIGNAL_PENDING);
             v->wakeup(false);
+        }
+    }
+
+    // CRTJMP（ldso 移交控制权到主程序入口）把 argc 地址（argv-1）放进 env[7]，让主程序
+    // _start(long *p) 的 p=r1 指向 argc。放在读完 env[0..9] 之后再写哨兵帧头，避免
+    // mmu_w 与 env 重叠或触发栈页 CoW 使 env 失效。
+    if (crt_r1) {
+        v->r(1) = crt_r1;
+        if (void* sent = v->mmu_w(new_sp, sizeof(uint64_t))) {
+            uint64_t entry_frame = v->frame_size_of(saved_pc + sizeof(bpf_insn));
+            uint64_t hdr = frame_flags_make(false, entry_frame, 0);
+            memcpy(sent, &hdr, sizeof(hdr));
         }
     }
 
