@@ -77,6 +77,8 @@ struct JitEntry {
     std::vector<uint32_t> pc_offsets; // BPF index -> code offset
     // 跨函数直跳第二入口（跳过 entry safepoint），offset from code。
     size_t entry_fast_offset = 0;
+    // 编译期缓存的帧大小（frame_size_of(gpa)），免去间接调用解析热路径加锁查 maps。
+    uint64_t frame_size = 0;
     // inline cache：每个 BPF->BPF call 站点一槽，缓存 callee 的 entry_fast 入口（0=未缓存）。
     // compile() 在 e.data()（RW）patch 占位为 &call_cache[idx]，再固化 RX，无运行时 patch。
     std::vector<uint64_t> call_cache;
@@ -121,8 +123,9 @@ struct HelperTable {
     // (vm*, callee_gpa, uint64_t* slot) -> void*: inline cache miss 慢路径。查 callee；
     //   命中则 *slot=target 返回 target，未编译则 v->pc_=callee_gpa 返回 nullptr。
     void* resolve_and_cache = nullptr;
-    // (vm*, ret_gpa, target, IndirectICSlot*): 间接调用慢路径 = call_indirect + 填槽
-    void* call_indirect_ic = nullptr;
+    // (vm*, target, IndirectICSlot*) -> void*: 间接调用 IC miss 的 JIT 内解析。
+    //   目标已编译则填充 slot 并返回 entry_fast（不触发 vm_exit）；未编译/非法返回 nullptr。
+    void* resolve_indirect_ic = nullptr;
 };
 
 // ---------------------------------------------------------------------------

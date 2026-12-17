@@ -98,6 +98,8 @@ public:
     void* resolve_call(vm* v, uint64_t callee_gpa) override;
 
 private:
+    // 经 pc_cache_ 快路径查已编译的 JitEntry，未编译/失败返回 nullptr。
+    JitEntry* resolve_entry(uint64_t callee_gpa);
     // VM field offsets
     static const size_t off_reg_;
     static const size_t off_pc_;
@@ -167,9 +169,9 @@ private:
     static bool helper_do_syscall(vm* v, uint32_t call_id);
     static bool helper_do_softfp(vm* v, uint32_t call_id);
     static void helper_call_indirect(vm* v, uint64_t ret_gpa, uint64_t target);
-    // 间接调用慢路径 + 单型 IC 填槽（目标已编译时）
-    static void helper_call_indirect_ic(vm* v, uint64_t ret_gpa, uint64_t target,
-                                        IndirectICSlot* slot);
+    // 间接调用 IC miss 的 JIT 内解析：目标已编译则填槽返回 entry_fast，否则 nullptr。
+    static void* helper_resolve_indirect_ic(vm* v, uint64_t target,
+                                            IndirectICSlot* slot);
     static void helper_call_bpf(vm* v, uint64_t ret_gpa, uint64_t callee_gpa);
     static int helper_return_to_caller(vm* v, uint64_t ret_gpa);
     // inline cache miss 慢路径：查 callee；命中则 *slot=target 返回 target，

@@ -57,8 +57,8 @@ JitCompiler<EmitterT>::JitCompiler() {
     helpers_.pop_frame        = (void*)&helper_pop_frame;
     helpers_.do_syscall       = (void*)&helper_do_syscall;
     helpers_.do_softfp        = (void*)&helper_do_softfp;
-    helpers_.call_indirect    = (void*)&helper_call_indirect;
-    helpers_.call_indirect_ic = (void*)&helper_call_indirect_ic;
+    helpers_.call_indirect       = (void*)&helper_call_indirect;
+    helpers_.resolve_indirect_ic = (void*)&helper_resolve_indirect_ic;
     helpers_.call_bpf         = (void*)&helper_call_bpf;
     helpers_.return_to_caller = (void*)&helper_return_to_caller;
     helpers_.resolve_and_cache = (void*)&helper_resolve_and_cache;
@@ -150,21 +150,20 @@ void JitCompiler<EmitterT>::helper_call_indirect(vm* v, uint64_t ret_gpa, uint64
     v->pc_ = target;
 }
 
-// 间接调用慢路径（带 IC 填槽）：语义同 helper_call_indirect；若目标已编译则把
-// {tag, entry_fast, frame} 写入站点槽，后续同目标走 JIT 内快路径
+// 间接调用 IC miss 的 JIT 内解析：仅查已编译入口（经 pc_cache_ 快路径，免加锁读帧槽），
+// 命中则更新 slot 并返回 entry_fast，让 JIT 直接内联 push_frame + call，不触发 vm_exit 拆栈。
+// 未编译或非法目标返回 nullptr，不改动 slot，由 JIT 回退 .slow 走完整校验与计数/编译。
 template<typename EmitterT>
-void JitCompiler<EmitterT>::helper_call_indirect_ic(vm* v, uint64_t ret_gpa, uint64_t target,
-                                                    IndirectICSlot* slot) {
-    helper_call_indirect(v, ret_gpa, target);
-    if (v->flags.load(std::memory_order_acquire) & (vm::VM_KILLED | vm::VM_EXITED)) return;
-    if (slot->tag != target) {
-        void* e = v->jit->resolve_call(v, target);
-        if (e) {
-            slot->tag = target;
-            slot->entry = e;
-            slot->frame = v->frame_size_of(target);
-        }
-    }
+void* JitCompiler<EmitterT>::helper_resolve_indirect_ic(vm* v, uint64_t target,
+                                                        IndirectICSlot* slot) {
+    auto* self = static_cast<JitCompiler<EmitterT>*>(v->jit.get());
+    JitEntry* f = self->resolve_entry(target);
+    if (!f) return nullptr;
+    void* entry_fast = (char*)f->code + f->entry_fast_offset;
+    slot->tag = target;
+    slot->entry = entry_fast;
+    slot->frame = f->frame_size;
+    return entry_fast;
 }
 
 template<typename EmitterT>
@@ -220,16 +219,28 @@ void* JitCompiler<EmitterT>::helper_mmu_stable(vm* v, uint64_t addr, uint64_t si
     return v->mmu_stable_slow(addr, (size_t)size);
 }
 
-// resolve_call — 由 helper_resolve_and_cache（cache miss 慢路径）调用，返回 callee 的
-//   entry_fast 入口；未编译返回 nullptr。
+// resolve_entry / resolve_call: 优先命中 pc_cache_，避免热多态间接调用每次哈希查表。
+
+template<typename EmitterT>
+JitEntry* JitCompiler<EmitterT>::resolve_entry(uint64_t callee_gpa) {
+    if (callee_gpa == 0) return nullptr;
+    auto& hot = pc_cache_[(callee_gpa >> 3) & (kPcCacheSlots - 1)];
+    if (hot.gpa == callee_gpa) {
+        return (hot.e != &failed_sentinel_) ? hot.e : nullptr;
+    }
+    auto it = entries_.find(callee_gpa);
+    if (it == entries_.end() || it->second.kind != JitEntryKind::Compiled) {
+        return nullptr;
+    }
+    hot = {callee_gpa, &it->second};
+    return &it->second;
+}
 
 template<typename EmitterT>
 void* JitCompiler<EmitterT>::resolve_call(vm* /*v*/, uint64_t callee_gpa) {
-    auto it = entries_.find(callee_gpa);
-    if (it == entries_.end()) return nullptr;
-    auto& f = it->second;
-    if (f.kind != JitEntryKind::Compiled) return nullptr;
-    return (char*)f.code + f.entry_fast_offset;
+    JitEntry* f = resolve_entry(callee_gpa);
+    if (!f) return nullptr;
+    return (char*)f->code + f->entry_fast_offset;
 }
 
 // ---------------------------------------------------------------------------
@@ -905,6 +916,7 @@ JitEntry* JitCompiler<EmitterT>::compile(vm* v, uint64_t gpa) {
     func.insn_count = compiled_count;
     func.pc_offsets = std::move(pc_offsets);
     func.entry_fast_offset = e.get_entry_fast_offset();  // 由 emit_prologue 生成
+    func.frame_size = v->frame_size_of(gpa);
     func.kind = JitEntryKind::Compiled;
     hot = {gpa, &func};
     // 逐条编译日志挂 BPF_JIT_DUMP（与 hex dump 配套定位 gpa）；BPF_DEBUG 只保留

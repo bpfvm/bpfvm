@@ -2765,7 +2765,7 @@ void AArch64Emitter::emit_call_indirect(const bpf_insn* insn, uint64_t ret_gpa,
     size_t flags_cbnz = emit_call_flags_check();
 
     // -  IC 检查：X0 = target（BPF dst 寄存器）；X1 = 槽地址（字面量占位，compile()
-    //    patch 成 &ic_slots[idx]）。未填槽时 tag==~0 与任何合法 gpa 都不等，必走 .slow
+    //    patch 成 &ic_slots[idx]）。未命中转 .slow_resolve 在 JIT 内解析。
     load_bpf(insn->dst_reg, X0);
     emit_insn(0x58000041u);               // ldr X1, [pc, #8]   (slot_addr)
     emit_insn(0x14000003u);               // b .+12             (跳过 8 字节数据)
@@ -2774,11 +2774,12 @@ void AArch64Emitter::emit_call_indirect(const bpf_insn* insn, uint64_t ret_gpa,
     ic_cache_offs.push_back(slot_data_off);
     ldr_imm(X2, X1, 0, true);             // X2 = tag
     cmp_reg(X2, X0, true);
-    size_t miss_b = size(); b_cond(ARMCond::NE);  // B.NE .slow
+    size_t miss_b = size(); b_cond(ARMCond::NE);  // B.NE .slow_resolve
     ldr_imm(X2, X1, 8, true);
-    size_t entry_cbz = size(); cbz(X2, true);     // CBZ slot->entry, .slow
+    size_t entry_cbz = size(); cbz(X2, true);     // CBZ slot->entry, .slow（冷槽哨兵相撞）
 
-    // -  内联 push_frame：frame[0] 的 callee_frame 从 IC 槽的 frame 字段取
+    // -  .fast_push：内联 push_frame（frame[0] 的 callee_frame 从 IC 槽取）+ blr entry_fast
+    size_t fast_push = size();
     auto pf = emit_push_frame_inline(FrameSrc{true, 0, slot_data_off}, ret_gpa);
 
     // -  cache 命中：blr X16 进 entry_fast。X28 已是 vm*，无需 mov X0,X28。
@@ -2787,18 +2788,30 @@ void AArch64Emitter::emit_call_indirect(const bpf_insn* insn, uint64_t ret_gpa,
     blr(X16);
     size_t after_call_b = size(); b_uncond();     // -> .cont
 
-    // -  .slow：flags!=0 / IC miss / entry 未填 / 栈快路径未命中。flush + target 重读 + helper -> vm_exit
+    // -  .slow_resolve（IC miss）：spill r0-r5 -> 查已编译 callee 填槽 -> restore。
+    //    已编译跳回 .fast_push 在 JIT 内完成调用；未编译/非法目标落入 .slow。
+    size_t slow_resolve = size();
+    patch_branch_cond(miss_b, slow_resolve);
+    spill_caller_saved();
+    // spill_caller_saved 只保存 X9-X14，不改动 X0(target)、X1(slot)、X28(vm*)。
+    mov_reg(X2, X1, true);                        // X2 = &ic_slots[idx]
+    mov_reg(X1, X0, true);                        // X1 = target
+    mov_reg(X0, X28, true);                       // X0 = vm*
+    call_helper(helpers_->resolve_indirect_ic);
+    restore_caller_saved();
+    size_t sr_hit_cbnz = size(); cbnz(X0, true);  // CBNZ X0, .fast_push
+    patch_branch_cond(sr_hit_cbnz, fast_push);
+
+    // -  .slow：flags!=0 / 冷槽哨兵相撞 / 未编译或非法目标 / 栈快路径未命中。flush + target 重读 + helper -> vm_exit
     size_t slow = size();
     patch_branch_cond(flags_cbnz, slow);
-    patch_branch_cond(miss_b, slow);
     patch_branch_cond(entry_cbz, slow);
     patch_branch_cond(pf.slow_cs, slow);
     flush_to_vm();
     ldr_imm(X2, X28, (int32_t)(off_reg_ + insn->dst_reg * 8), true);  // X2 = target
     mov_reg(X0, X28, true);                       // X0 = vm*
     mov_imm(X1, ret_gpa, true);                   // X1 = ret_gpa
-    ldr_literal_at(X3, slot_data_off);            // X3 = &ic_slots[idx]（重取快路径字面量）
-    call_helper(helpers_->call_indirect_ic);
+    call_helper(helpers_->call_indirect);
     size_t slow_b = size(); b_uncond();
     patch_branch_uncond(slow_b, vm_exit_offset);
 

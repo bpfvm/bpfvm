@@ -3281,11 +3281,13 @@ void X86Emitter::emit_call_indirect(const bpf_insn* insn, uint64_t ret_gpa,
                                       int bpf_index, std::vector<size_t>& ic_cache_offs) {
     (void)abort_patches; (void)bpf_index;
     reset_block_state();
-    // 单型内联缓存：命中时走与直连 call 相同的 JIT 内 push+call；未命中/栈快路径未命中走 .slow。
-    // -  调用点 safepoint：flags!=0 走 .slow
+    // 单型内联缓存 + JIT 内解析慢路径：
+    //   - 命中直接内联 push_frame + call entry_fast；
+    //   - 未命中走 .slow_resolve 查已编译目标并填槽，命中则跳回 .fast_push 在 JIT 内完成调用
+    //     （不触发 vm_exit 拆毁上层 JIT 调用栈）；
+    //   - 仅当 flags!=0 / 目标未编译或非法 / 栈快路径未命中时走 .slow 退回 vm::step()。
     size_t flags_jnz = emit_call_flags_check();
-    // -  IC 检查：R11 = 目标 gpa（BPF dst 寄存器）；槽地址占位 compile() patch 成
-    //    &ic_slots[idx]。先验 tag 与 entry 非空，确保进 push_frame 前所有可退回 .slow 的条件已满足。
+    // -  IC 检查：R11 = 目标 gpa（BPF dst 寄存器）；槽地址占位 compile() patch 成 &ic_slots[idx]。
     load_bpf(insn->dst_reg, X86::R11);
     size_t slot_a_off = size() + 2;
     emit8(0x48); emit8(0xB8); emit64(0);                      // mov rax, <slot_addr>
@@ -3293,33 +3295,47 @@ void X86Emitter::emit_call_indirect(const bpf_insn* insn, uint64_t ret_gpa,
     emit8(0x48); emit8(0x8B); emit8(0x08);                    // mov rcx, [rax]   (tag)
     emit8(0x4C); emit8(0x39); emit8(0xD9);                    // cmp rcx, r11
     size_t miss_jne = size();
-    emit8(0x0F); emit8(0x85); emit32(0);                      // JNE .slow
+    emit8(0x0F); emit8(0x85); emit32(0);                      // JNE .slow_resolve
     emit8(0x48); emit8(0x83); emit8(0x78); emit8(0x08); emit8(0x00); // cmp qword [rax+8], 0
     size_t entry_jz = size();
-    emit8(0x0F); emit8(0x84); emit32(0);                      // JZ .slow
+    emit8(0x0F); emit8(0x84); emit32(0);                      // JZ .slow（冷槽哨兵相撞）
 
-    // -  内联 push_frame：frame[0] 的 callee_frame 从 IC 槽的 frame 字段取
+    // -  .fast_push：内联 push_frame（frame[0] 的 callee_frame 从 IC 槽取）+ 直接 call entry_fast
+    size_t fast_push = size();
     auto pf = emit_push_frame_inline(FrameSrc{true, 0, slot_a_off}, ret_gpa);
 
-    // -  命中：entry 从槽重取后直接 call
     mov_rip_literal(X86::R11, slot_a_off);                    // r11 = slot_addr（重取字面量）
     emit8(0x4D); emit8(0x8B); emit8(0x5B); emit8(0x08);       // mov r11, [r11+0x8] (entry_fast)
     emit8(0x41); emit8(0xFF); emit8(0xD3);                    // call r11
     size_t after_call_jmp = size();
     emit8(0xE9); emit32(0);                                   // jmp .cont（占位）
 
-    // -  .slow：flags!=0 / IC miss / entry 未填 / 栈快路径未命中。flush + helper（填槽）-> vm_exit
+    // -  .slow_resolve（IC miss）：spill r0-r5 -> 查已编译 callee 填槽 -> restore。
+    //    已编译跳回 .fast_push，未编译/非法目标落入 .slow。
+    size_t slow_resolve = size();
+    patch_branch_cond(miss_jne, slow_resolve);
+    spill_caller_saved();
+    // spill_caller_saved 只 push r0-r5，不改动 RAX(slot)、R11(target)、RBP(vm*)。
+    mov_r64(X86::RDX, X86::RAX);                              // rdx = &ic_slots[idx]
+    mov_r64(X86::RSI, X86::R11);                              // rsi = target
+    mov_r64(X86::RDI, X86::RBP);                              // rdi = vm*
+    call_helper(helpers_->resolve_indirect_ic);
+    restore_caller_saved();
+    test_rax_rax();
+    size_t sr_hit_jnz = size();
+    emit8(0x0F); emit8(0x85); emit32(0);                      // JNZ .fast_push
+    patch_branch_cond(sr_hit_jnz, fast_push);
+
+    // -  .slow：flags!=0 / 冷槽哨兵相撞 / 未编译或非法目标 / 栈快路径未命中。flush + helper -> vm_exit
     size_t slow = size();
     patch_branch_cond(flags_jnz, slow);
-    patch_branch_cond(miss_jne, slow);
     patch_branch_cond(entry_jz, slow);
     patch_branch_cond(pf.slow_jae, slow);
     flush_to_vm();
     load_r64(X86::RDX, (int32_t)(off_reg_ + insn->dst_reg * 8));
     mov_r64(X86::RDI, X86::RBP);
     emit8(0x48); emit8(0xBE); emit64(ret_gpa);                // mov rsi, ret_gpa
-    mov_rip_literal(X86::RCX, slot_a_off);                    // rcx = &ic_slots[idx]（重取快路径字面量）
-    call_helper(helpers_->call_indirect_ic);
+    call_helper(helpers_->call_indirect);
     size_t slow_jmp = size();
     emit8(0xE9); emit32(0);
     patch_branch_uncond(slow_jmp, vm_exit_offset);

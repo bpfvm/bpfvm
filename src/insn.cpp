@@ -1379,6 +1379,10 @@ bool vm::is_jit_compiled(uint64_t gpa) {
     return jit && jit->resolve_call(this, gpa) != nullptr;
 }
 
+uint64_t vm::jit_func_runs() const {
+    return jit ? jit->stats.jit_func_runs : 0;
+}
+
 void vm::fill_tlb_entry(TlbEntry& dst, const memmap& m) {
     // Pending-CoW writable segments leave limit_r=0 so coalesced read caches can
     // never observe a stale pre-CoW host page if a later write in the same block triggers CoW.

@@ -2425,6 +2425,194 @@ void test_jit_trailing_frame_slot_deopt() {
     assert(success);
 }
 
+// 多态间接调用回归：同一 BPF_CALL|BPF_X 站点在两个已编译目标间交替，
+// 验证：
+//   - 嵌套在直接调用内时 .slow_resolve -> .fast_push 不触发逐次 vm_exit 拆栈，上层 .cont 与 r6-r9 完好；
+//   - r1-r5（含作为目标的 r3）全部在调用间完好保留，两个 callee 各自不同的 frame_slot 均正确写入新帧；
+//   - IC 槽填有合法已编译目标后，传入垃圾目标（0 / ~0ULL）能干净回退 .slow 并置 VM_KILLED。
+void test_call_indirect_polymorphic() {
+    std::cout << "--- Running Test: test_call_indirect_polymorphic ---" << std::endl;
+    const char* jit_env = getenv("JIT_ENABLE");
+    bool jit_on = !jit_env || strcmp(jit_env, "0") != 0;
+    const char* old_thresh = getenv("JIT_THRESHOLD");
+    std::string saved_thresh = old_thresh ? old_thresh : "";
+    setenv("JIT_THRESHOLD", "10", 1);
+
+    bool success = true;
+
+    // 子用例 A：main 外层循环 --(JIT direct call)--> wrapper --(polymorphic call r3)--> callee_a / callee_b
+    {
+        constexpr uint64_t main_addr       = 0x1000;
+        constexpr uint64_t outer_loop_addr = main_addr + 4 * sizeof(bpf_insn);
+        constexpr uint64_t wrapper_addr    = main_addr + 14 * sizeof(bpf_insn);
+        constexpr uint64_t callee_a_seg    = 0x2000;
+        constexpr uint64_t callee_a        = callee_a_seg + 8; // 前 8B 为 frame_slot(64)
+        constexpr uint64_t callee_b_seg    = 0x3000;
+        constexpr uint64_t callee_b        = callee_b_seg + 8; // 前 8B 为 frame_slot(128)
+        constexpr int      outer_iters     = 20;
+        constexpr int      inner_iters     = 20;
+
+        // main (idx 0..13) + wrapper (idx 14..37) 放同一段，经 BPF_CALL(src=1) 直连调用；
+        // 外层循环 20 次确保 outer_loop 与 wrapper 入口都过 JIT_THRESHOLD=10 并走 entry_fast/.cont。
+        bpf_insn main_and_wrapper[] = {
+            // main (idx 0..13): r8/r9 放哨兵值，外层循环调 wrapper，验证上层 .cont 恢复完整
+            { BPF_ALU64 | BPF_MOV | BPF_K, 6, 0, 0, 0 },                    // 0: r6 = outer_acc = 0
+            { BPF_ALU64 | BPF_MOV | BPF_K, 7, 0, 0, 0 },                    // 1: r7 = k = 0
+            { BPF_ALU64 | BPF_MOV | BPF_K, 8, 0, 0, 333 },                  // 2: r8 = 333
+            { BPF_ALU64 | BPF_MOV | BPF_K, 9, 0, 0, 444 },                  // 3: r9 = 444
+            // outer_loop (idx 4, gpa=0x1020):
+            { BPF_JMP | BPF_JGE | BPF_K,   7, 0, 5, outer_iters },          // 4: if k >= 20 goto 10
+            { BPF_ALU64 | BPF_MOV | BPF_X, 1, 7, 0, 0 },                    // 5: r1 = k
+            { BPF_JMP | BPF_CALL,          0, 1, 0, 7 },                    // 6: call wrapper (6+1+7=14)
+            { BPF_ALU64 | BPF_ADD | BPF_X, 6, 0, 0, 0 },                    // 7: r6 += r0
+            { BPF_ALU64 | BPF_ADD | BPF_K, 7, 0, 0, 1 },                    // 8: k++
+            { BPF_JMP | BPF_JA,            0, 0, -6, 0 },                   // 9: goto 4
+            // outer_done (idx 10):
+            { BPF_ALU64 | BPF_MOV | BPF_X, 0, 6, 0, 0 },                    // 10: r0 = outer_acc
+            { BPF_ALU64 | BPF_ADD | BPF_X, 0, 8, 0, 0 },                    // 11: r0 += r8
+            { BPF_ALU64 | BPF_ADD | BPF_X, 0, 9, 0, 0 },                    // 12: r0 += r9
+            { BPF_JMP | BPF_EXIT,          0, 0, 0, 0 },                    // 13: exit
+            // wrapper (idx 14..37, gpa=0x1070):
+            { BPF_ALU64 | BPF_MOV | BPF_K, 6, 0, 0, 0 },                    // 14: r6 = acc = 0
+            { BPF_ALU64 | BPF_MOV | BPF_K, 7, 0, 0, 0 },                    // 15: r7 = i = 0
+            { BPF_LD | BPF_IMM | BPF_DW,   8, 0, 0, (int32_t)callee_a },    // 16-17: r8 = callee_a
+            { 0, 0, 0, 0, 0 },
+            { BPF_LD | BPF_IMM | BPF_DW,   9, 0, 0, (int32_t)callee_b },    // 18-19: r9 = callee_b
+            { 0, 0, 0, 0, 0 },
+            // inner_loop (idx 20, gpa=0x10a0):
+            { BPF_JMP | BPF_JGE | BPF_K,   7, 0, 13, inner_iters },         // 20: if i >= 20 goto 34
+            { BPF_ALU64 | BPF_MOV | BPF_X, 3, 8, 0, 0 },                    // 21: r3 = callee_a
+            { BPF_ALU64 | BPF_MOV | BPF_X, 1, 7, 0, 0 },                    // 22: r1 = i
+            { BPF_ALU64 | BPF_AND | BPF_K, 1, 0, 0, 1 },                    // 23: r1 = i & 1
+            { BPF_JMP | BPF_JEQ | BPF_K,   1, 0, 1, 0 },                    // 24: if (i&1)==0 goto 26
+            { BPF_ALU64 | BPF_MOV | BPF_X, 3, 9, 0, 0 },                    // 25: r3 = callee_b
+            { BPF_ALU64 | BPF_MOV | BPF_X, 1, 7, 0, 0 },                    // 26: r1 = i
+            { BPF_ALU64 | BPF_MOV | BPF_K, 2, 0, 0, 2 },                    // 27: r2 = 2
+            { BPF_ALU64 | BPF_MOV | BPF_K, 4, 0, 0, 4 },                    // 28: r4 = 4
+            { BPF_ALU64 | BPF_MOV | BPF_K, 5, 0, 0, 5 },                    // 29: r5 = 5
+            { BPF_JMP | BPF_CALL | BPF_X,  3, 0, 0, 0 },                    // 30: call r3 (r1-r5 全活跃)
+            { BPF_ALU64 | BPF_ADD | BPF_X, 6, 0, 0, 0 },                    // 31: r6 += r0
+            { BPF_ALU64 | BPF_ADD | BPF_K, 7, 0, 0, 1 },                    // 32: i++
+            { BPF_JMP | BPF_JA,            0, 0, -14, 0 },                  // 33: goto 20
+            // inner_done (idx 34):
+            { BPF_ALU64 | BPF_MOV | BPF_X, 0, 6, 0, 0 },                    // 34: r0 = acc
+            { BPF_ALU64 | BPF_ADD | BPF_X, 0, 8, 0, 0 },                    // 35: r0 += r8
+            { BPF_ALU64 | BPF_ADD | BPF_X, 0, 9, 0, 0 },                    // 36: r0 += r9
+            { BPF_JMP | BPF_EXIT,          0, 0, 0, 0 },                    // 37: exit
+        };
+
+        // 构造带指定 frame_slot 的 callee：改写 r6-r9 校验帧恢复，返回 (r1..r5 之和) + frame_size + bonus
+        auto make_callee = [](uint64_t frame_sz, int32_t bonus) {
+            uint64_t raw = make_frame_slot(frame_sz);
+            bpf_insn slot_ins{};
+            memcpy(&slot_ins, &raw, sizeof(slot_ins));
+            return std::vector<bpf_insn>{
+                slot_ins,
+                { BPF_ALU64 | BPF_MOV | BPF_K, 6, 0, 0, 666 },
+                { BPF_ALU64 | BPF_MOV | BPF_K, 7, 0, 0, 777 },
+                { BPF_ALU64 | BPF_MOV | BPF_K, 8, 0, 0, 888 },
+                { BPF_ALU64 | BPF_MOV | BPF_K, 9, 0, 0, 999 },
+                { BPF_LDX | BPF_MEM | BPF_DW,  0, 10, 0, 0 },
+                { BPF_ALU64 | BPF_AND | BPF_K, 0, 0, 0, 0xFFFFFF },
+                { BPF_ALU64 | BPF_ADD | BPF_X, 0, 1, 0, 0 },
+                { BPF_ALU64 | BPF_ADD | BPF_X, 0, 2, 0, 0 },
+                { BPF_ALU64 | BPF_ADD | BPF_X, 0, 3, 0, 0 },
+                { BPF_ALU64 | BPF_ADD | BPF_X, 0, 4, 0, 0 },
+                { BPF_ALU64 | BPF_ADD | BPF_X, 0, 5, 0, 0 },
+                { BPF_ALU64 | BPF_ADD | BPF_K, 0, 0, 0, bonus },
+                { BPF_JMP | BPF_EXIT,          0, 0, 0, 0 },
+            };
+        };
+        auto code_a = make_callee(64, 1);
+        auto code_b = make_callee(128, 10);
+
+        auto ebpf_vm = vm::create();
+        { [[maybe_unused]] bool ok = load_program_to_vm(ebpf_vm, main_and_wrapper, sizeof(main_and_wrapper) / sizeof(bpf_insn), main_addr); assert(ok); }
+        { [[maybe_unused]] bool ok = load_program_to_vm(ebpf_vm, code_a.data(), code_a.size(), callee_a_seg); assert(ok); }
+        { [[maybe_unused]] bool ok = load_program_to_vm(ebpf_vm, code_b.data(), code_b.size(), callee_b_seg); assert(ok); }
+
+        uint64_t ret = ebpf_vm->run(&option);
+        uint64_t per_call = 0;
+        for (int i = 0; i < inner_iters; i++) {
+            uint64_t target = (i & 1) ? callee_b : callee_a;
+            uint64_t frame_sz = (i & 1) ? 128 : 64;
+            uint64_t bonus = (i & 1) ? 10 : 1;
+            per_call += (uint64_t)i + 2 + target + 4 + 5 + frame_sz + bonus;
+        }
+        per_call += callee_a + callee_b;
+        uint64_t expected = (uint64_t)outer_iters * per_call + 333 + 444;
+
+        bool ok_a = (ret == expected);
+        if (!ok_a) {
+            fprintf(stderr, "  subcase A: expected %lu, got %lu\n",
+                    (unsigned long)expected, (unsigned long)ret);
+        }
+        if (jit_on) {
+            // outer_loop、wrapper 与两个 callee 均须已编译，且热态嵌套调用不再触发逐次 vm_exit
+            bool compiled = ebpf_vm->is_jit_compiled(outer_loop_addr) &&
+                            ebpf_vm->is_jit_compiled(wrapper_addr) &&
+                            ebpf_vm->is_jit_compiled(callee_a) &&
+                            ebpf_vm->is_jit_compiled(callee_b);
+            uint64_t runs = ebpf_vm->jit_func_runs();
+            if (!compiled || runs >= 80) {
+                fprintf(stderr, "  subcase A JIT check failed: compiled=%d (outer=%d wrap=%d a=%d b=%d) jit_func_runs=%lu\n",
+                        (int)compiled,
+                        (int)ebpf_vm->is_jit_compiled(outer_loop_addr),
+                        (int)ebpf_vm->is_jit_compiled(wrapper_addr),
+                        (int)ebpf_vm->is_jit_compiled(callee_a),
+                        (int)ebpf_vm->is_jit_compiled(callee_b),
+                        (unsigned long)runs);
+                ok_a = false;
+            }
+        }
+        success &= ok_a;
+    }
+
+    // 子用例 B：IC 槽已填合法已编译目标后，改传垃圾目标（0 与 ~0ULL）必须干净置 VM_KILLED
+    for (uint64_t bad_target : {0ULL, ~0ULL}) {
+        constexpr uint64_t main_addr = 0x1000;
+        constexpr uint64_t good_addr = 0x2000;
+        bpf_insn prog[] = {
+            { BPF_ALU64 | BPF_MOV | BPF_K, 7, 0, 0, 0 },                    // 0: i = 0
+            { BPF_LD | BPF_IMM | BPF_DW,   8, 0, 0, (int32_t)good_addr },   // 1-2: r8 = good_addr
+            { 0, 0, 0, 0, 0 },
+            { BPF_LD | BPF_IMM | BPF_DW,   9, 0, 0, (int32_t)(bad_target & 0xFFFFFFFFULL) }, // 3-4: r9 = bad_target
+            { 0, 0, 0, 0, (int32_t)(bad_target >> 32) },
+            // loop (idx 5): 前 25 轮调 good_addr（编译并填 IC 槽），第 25 轮改调 bad_target
+            { BPF_ALU64 | BPF_MOV | BPF_X, 6, 8, 0, 0 },                    // 5: r6 = good_addr
+            { BPF_JMP | BPF_JLT | BPF_K,   7, 0, 1, 25 },                   // 6: if i < 25 goto 8
+            { BPF_ALU64 | BPF_MOV | BPF_X, 6, 9, 0, 0 },                    // 7: r6 = bad_target
+            { BPF_JMP | BPF_CALL | BPF_X,  6, 0, 0, 0 },                    // 8: call r6 (callee-saved 目标寄存器)
+            { BPF_ALU64 | BPF_ADD | BPF_K, 7, 0, 0, 1 },                    // 9: i++
+            { BPF_JMP | BPF_JLT | BPF_K,   7, 0, -6, 30 },                  // 10: if i < 30 goto 5
+            { BPF_ALU64 | BPF_MOV | BPF_K, 0, 0, 0, 0 },                    // 11: r0 = 0
+            { BPF_JMP | BPF_EXIT,          0, 0, 0, 0 },                    // 12: exit
+        };
+        bpf_insn good[] = {
+            { BPF_ALU64 | BPF_MOV | BPF_K, 0, 0, 0, 1 },
+            { BPF_JMP | BPF_EXIT,          0, 0, 0, 0 },
+        };
+        auto ebpf_vm = vm::create();
+        { [[maybe_unused]] bool ok = load_program_to_vm(ebpf_vm, prog, sizeof(prog) / sizeof(bpf_insn), main_addr); assert(ok); }
+        { [[maybe_unused]] bool ok = load_program_to_vm(ebpf_vm, good, sizeof(good) / sizeof(bpf_insn), good_addr); assert(ok); }
+        ebpf_vm->run(&option);
+        bool killed = (ebpf_vm->get_flags() & vm::VM_KILLED) != 0;
+        bool jit_ok = !jit_on || (ebpf_vm->is_jit_compiled(main_addr + 5 * sizeof(bpf_insn)) &&
+                                  ebpf_vm->is_jit_compiled(good_addr));
+        if (!killed || !jit_ok) {
+            fprintf(stderr, "  subcase B (target=0x%lx): killed=%d jit_ok=%d\n",
+                    (unsigned long)bad_target, (int)killed, (int)jit_ok);
+        }
+        success &= (killed && jit_ok);
+    }
+
+    if (old_thresh) setenv("JIT_THRESHOLD", saved_thresh.c_str(), 1);
+    else unsetenv("JIT_THRESHOLD");
+
+    print_test_result("test_call_indirect_polymorphic", success);
+    assert(success);
+}
+
 int main() {
     std::cout << "Starting eBPF VM Tests..." << std::endl;
     setenv("BPF_TEST_NO_CLEAN_MMAP", "1", 1);
@@ -2545,6 +2733,7 @@ int main() {
     test_jit_xmm_spill_deopt_preserves_stack();
     test_jit_review_regressions();
     test_jit_trailing_frame_slot_deopt();
+    test_call_indirect_polymorphic();
 
     std::cout << "All eBPF VM Tests completed." << std::endl;
     return 0;
